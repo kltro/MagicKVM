@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import MagicKVMCore
 
 public enum AnnotationTool: String, CaseIterable, Sendable {
     case select
@@ -81,6 +82,182 @@ public enum AnnotationItem: Equatable, Sendable {
     case highlighter(points: [CGPoint], color: AnnotationColorPreset, lineWidth: CGFloat)
     case mosaic(points: [CGPoint], brushRadius: CGFloat)
     case text(content: String, position: CGPoint, color: AnnotationColorPreset, fontSize: CGFloat)
+
+    public func translated(by delta: CGPoint) -> AnnotationItem {
+        switch self {
+        case .rect(let origin, let end, let color, let lineWidth, let isFilled):
+            return .rect(
+                origin: CGPoint(x: origin.x + delta.x, y: origin.y + delta.y),
+                end: CGPoint(x: end.x + delta.x, y: end.y + delta.y),
+                color: color,
+                lineWidth: lineWidth,
+                isFilled: isFilled
+            )
+        case .ellipse(let origin, let end, let color, let lineWidth, let isFilled):
+            return .ellipse(
+                origin: CGPoint(x: origin.x + delta.x, y: origin.y + delta.y),
+                end: CGPoint(x: end.x + delta.x, y: end.y + delta.y),
+                color: color,
+                lineWidth: lineWidth,
+                isFilled: isFilled
+            )
+        case .arrow(let start, let end, let color, let lineWidth, let hasArrowhead):
+            return .arrow(
+                start: CGPoint(x: start.x + delta.x, y: start.y + delta.y),
+                end: CGPoint(x: end.x + delta.x, y: end.y + delta.y),
+                color: color,
+                lineWidth: lineWidth,
+                hasArrowhead: hasArrowhead
+            )
+        case .pen(let points, let color, let lineWidth):
+            return .pen(
+                points: points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) },
+                color: color,
+                lineWidth: lineWidth
+            )
+        case .highlighter(let points, let color, let lineWidth):
+            return .highlighter(
+                points: points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) },
+                color: color,
+                lineWidth: lineWidth
+            )
+        case .mosaic(let points, let brushRadius):
+            return .mosaic(
+                points: points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) },
+                brushRadius: brushRadius
+            )
+        case .text(let content, let position, let color, let fontSize):
+            return .text(
+                content: content,
+                position: CGPoint(x: position.x + delta.x, y: position.y + delta.y),
+                color: color,
+                fontSize: fontSize
+            )
+        }
+    }
+
+    public var controlHandles: [CGPoint] {
+        switch self {
+        case .rect(let origin, let end, _, _, _), .ellipse(let origin, let end, _, _, _):
+            return ScreenshotGeometry.rectCornerHandles(origin: origin, end: end)
+        case .arrow(let start, let end, _, _, _):
+            return [start, end]
+        case .pen, .highlighter, .mosaic, .text:
+            return []
+        }
+    }
+
+    public func controlHandleAnchor(at index: Int) -> CGPoint? {
+        switch self {
+        case .rect(let origin, let end, _, _, _), .ellipse(let origin, let end, _, _, _):
+            let corners = ScreenshotGeometry.rectCornerHandles(origin: origin, end: end)
+            guard (0..<4).contains(index) else { return nil }
+            return corners[(index + 2) % 4]
+        case .arrow(let start, let end, _, _, _):
+            if index == 0 { return end }
+            if index == 1 { return start }
+            return nil
+        case .pen, .highlighter, .mosaic, .text:
+            return nil
+        }
+    }
+
+    public func updatingHandle(at index: Int, to point: CGPoint, shiftPressed: Bool) -> AnnotationItem {
+        guard let anchor = controlHandleAnchor(at: index) else { return self }
+        return updatingHandle(at: index, anchor: anchor, to: point, shiftPressed: shiftPressed)
+    }
+
+    public func updatingHandle(at index: Int, anchor: CGPoint, to point: CGPoint, shiftPressed: Bool) -> AnnotationItem {
+        switch self {
+        case .rect(_, _, let color, let lineWidth, let isFilled):
+            let updated = ScreenshotGeometry.updateRectWithAnchor(
+                anchor: anchor,
+                to: point,
+                constrainSquare: shiftPressed
+            )
+            return .rect(origin: updated.origin, end: updated.end, color: color, lineWidth: lineWidth, isFilled: isFilled)
+        case .ellipse(_, _, let color, let lineWidth, let isFilled):
+            let updated = ScreenshotGeometry.updateRectWithAnchor(
+                anchor: anchor,
+                to: point,
+                constrainSquare: shiftPressed
+            )
+            return .ellipse(origin: updated.origin, end: updated.end, color: color, lineWidth: lineWidth, isFilled: isFilled)
+        case .arrow(_, _, let color, let lineWidth, let hasArrowhead):
+            let updated = ScreenshotGeometry.updateLineWithAnchor(
+                anchor: anchor,
+                handleIndex: index,
+                to: point,
+                snapEightDirections: shiftPressed
+            )
+            return .arrow(start: updated.start, end: updated.end, color: color, lineWidth: lineWidth, hasArrowhead: hasArrowhead)
+        case .pen, .highlighter, .mosaic, .text:
+            return self
+        }
+    }
+
+    public var boundingRect: CGRect {
+        switch self {
+        case .rect(let origin, let end, _, let lineWidth, _), .ellipse(let origin, let end, _, let lineWidth, _):
+            return AnnotationRenderer.normalizedRect(from: origin, to: end).insetBy(dx: -lineWidth * 0.5, dy: -lineWidth * 0.5)
+        case .arrow(let start, let end, _, let lineWidth, _):
+            return AnnotationRenderer.normalizedRect(from: start, to: end).insetBy(dx: -max(4, lineWidth), dy: -max(4, lineWidth))
+        case .pen(let pts, _, let lineWidth):
+            return AnnotationRenderer.pointsBoundingRect(pts).insetBy(dx: -lineWidth * 0.5, dy: -lineWidth * 0.5)
+        case .highlighter(let pts, _, let lineWidth):
+            let pad = max(10.0, lineWidth * 3.4) * 0.5
+            return AnnotationRenderer.pointsBoundingRect(pts).insetBy(dx: -pad, dy: -pad)
+        case .mosaic(let pts, let radius):
+            return AnnotationRenderer.pointsBoundingRect(pts).insetBy(dx: -radius, dy: -radius)
+        case .text(let content, let position, _, let fontSize):
+            return AnnotationRenderer.textBoundingRect(content: content, position: position, fontSize: fontSize)
+        }
+    }
+
+    public func updatingColor(_ newColor: AnnotationColorPreset) -> AnnotationItem {
+        switch self {
+        case .rect(let o, let e, _, let w, let f):
+            return .rect(origin: o, end: e, color: newColor, lineWidth: w, isFilled: f)
+        case .ellipse(let o, let e, _, let w, let f):
+            return .ellipse(origin: o, end: e, color: newColor, lineWidth: w, isFilled: f)
+        case .arrow(let s, let e, _, let w, let h):
+            return .arrow(start: s, end: e, color: newColor, lineWidth: w, hasArrowhead: h)
+        case .pen(let pts, _, let w):
+            return .pen(points: pts, color: newColor, lineWidth: w)
+        case .highlighter(let pts, _, let w):
+            return .highlighter(points: pts, color: newColor, lineWidth: w)
+        case .mosaic:
+            return self
+        case .text(let content, let pos, _, let fs):
+            return .text(content: content, position: pos, color: newColor, fontSize: fs)
+        }
+    }
+
+    public func updatingLineWidth(_ newWidth: CGFloat) -> AnnotationItem {
+        switch self {
+        case .rect(let o, let e, let c, _, let f):
+            return .rect(origin: o, end: e, color: c, lineWidth: newWidth, isFilled: f)
+        case .ellipse(let o, let e, let c, _, let f):
+            return .ellipse(origin: o, end: e, color: c, lineWidth: newWidth, isFilled: f)
+        case .arrow(let s, let e, let c, _, let h):
+            return .arrow(start: s, end: e, color: c, lineWidth: newWidth, hasArrowhead: h)
+        case .pen(let pts, let c, _):
+            return .pen(points: pts, color: c, lineWidth: newWidth)
+        case .highlighter(let pts, let c, _):
+            return .highlighter(points: pts, color: c, lineWidth: newWidth)
+        case .mosaic(let pts, _):
+            return .mosaic(points: pts, brushRadius: max(12.0, newWidth * 4.0))
+        case .text:
+            return self
+        }
+    }
+
+    public func updatingFontSize(_ newFontSize: CGFloat) -> AnnotationItem {
+        if case .text(let content, let pos, let c, _) = self {
+            return .text(content: content, position: pos, color: c, fontSize: newFontSize)
+        }
+        return self
+    }
 }
 
 public enum AnnotationRenderer {
@@ -136,10 +313,63 @@ public enum AnnotationRenderer {
             return polylineHitTest(points, point: point, threshold: brushRadius + tolerance * 0.5)
 
         case .text(let content, let position, _, let fontSize):
-            let approxW = max(24.0, CGFloat(content.count) * fontSize * 0.72)
-            let box = CGRect(x: position.x, y: position.y, width: approxW, height: fontSize * 1.35)
-            return box.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+            let box = textBoundingRect(content: content, position: position, fontSize: fontSize)
+            return box.insetBy(dx: -tolerance * 0.6, dy: -tolerance * 0.6).contains(point)
         }
+    }
+
+    public static func textBoundingRect(content: String, position: CGPoint, fontSize: CGFloat) -> CGRect {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let size = (content as NSString).size(withAttributes: [.font: font])
+        return CGRect(
+            x: position.x,
+            y: position.y,
+            width: max(24.0, ceil(size.width)),
+            height: max(ceil(fontSize * 1.3), ceil(size.height))
+        )
+    }
+
+    public static func pointsBoundingRect(_ pts: [CGPoint]) -> CGRect {
+        guard let first = pts.first else { return .zero }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in pts.dropFirst() {
+            minX = min(minX, p.x)
+            maxX = max(maxX, p.x)
+            minY = min(minY, p.y)
+            maxY = max(maxY, p.y)
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    public static func hitTestControlHandle(of item: AnnotationItem, point: CGPoint, tolerance: CGFloat = 9.0) -> Int? {
+        for (idx, h) in item.controlHandles.enumerated() {
+            if hypot(point.x - h.x, point.y - h.y) <= tolerance {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    /// 绘制 Snipaste 风格选中标注虚线框与控制点（仅预览层绘制，导出 PNG 绝不包含）
+    public static func drawSelectionOverlay(for item: AnnotationItem, in ctx: CGContext) {
+        let snipBlue = CGColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 0.92)
+        let box = item.boundingRect.insetBy(dx: -4.0, dy: -4.0)
+        ctx.saveGState()
+        ctx.setStrokeColor(snipBlue)
+        ctx.setLineWidth(1.2)
+        ctx.setLineDash(phase: 0, lengths: [4.0, 3.0])
+        ctx.stroke(box)
+        ctx.setLineDash(phase: 0, lengths: [])
+
+        for h in item.controlHandles {
+            let hr = CGRect(x: h.x - 4.0, y: h.y - 4.0, width: 8.0, height: 8.0)
+            ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+            ctx.fillEllipse(in: hr)
+            ctx.setStrokeColor(snipBlue)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: hr)
+        }
+        ctx.restoreGState()
     }
 
     private static func polylineHitTest(_ pts: [CGPoint], point: CGPoint, threshold: CGFloat) -> Bool {

@@ -120,6 +120,75 @@ public enum ScreenshotGeometry {
         }
         return false
     }
+
+    /// 返回规范化矩形 4 个角点控制手柄（顺时针：左上、右上、右下、左下；AppKit 左下角原点）
+    public static func rectCornerHandles(origin: CGPoint, end: CGPoint) -> [CGPoint] {
+        let minX = min(origin.x, end.x)
+        let maxX = max(origin.x, end.x)
+        let minY = min(origin.y, end.y)
+        let maxY = max(origin.y, end.y)
+        return [
+            CGPoint(x: minX, y: maxY), // 0: 左上
+            CGPoint(x: maxX, y: maxY), // 1: 右上
+            CGPoint(x: maxX, y: minY), // 2: 右下
+            CGPoint(x: minX, y: minY)  // 3: 左下
+        ]
+    }
+
+    /// 拖动矩形/椭圆角点手柄（固定对角锚点），支持 Shift 锁定正方形/正圆
+    public static func updateRectHandle(
+        origin: CGPoint,
+        end: CGPoint,
+        handleIndex: Int,
+        to point: CGPoint,
+        constrainSquare: Bool
+    ) -> (origin: CGPoint, end: CGPoint) {
+        let corners = rectCornerHandles(origin: origin, end: end)
+        guard (0..<4).contains(handleIndex) else { return (origin, end) }
+        let anchor = corners[(handleIndex + 2) % 4]
+        return updateRectWithAnchor(anchor: anchor, to: point, constrainSquare: constrainSquare)
+    }
+
+    /// 使用拖动开始时锁定的对角锚点更新矩形/椭圆（避免跨过对边时锚点跳变）
+    public static func updateRectWithAnchor(
+        anchor: CGPoint,
+        to point: CGPoint,
+        constrainSquare: Bool
+    ) -> (origin: CGPoint, end: CGPoint) {
+        let moved = constrainSquare ? constrainSquareEnd(from: anchor, to: point) : point
+        return (anchor, moved)
+    }
+
+    /// 拖动箭头/直线起终点手柄（0: start, 1: end），支持 Shift 锁 8 方向
+    public static func updateLineHandle(
+        start: CGPoint,
+        end: CGPoint,
+        handleIndex: Int,
+        to point: CGPoint,
+        snapEightDirections: Bool
+    ) -> (start: CGPoint, end: CGPoint) {
+        switch handleIndex {
+        case 0:
+            let newStart = snapEightDirections ? snapLineEnd(from: end, to: point) : point
+            return (newStart, end)
+        case 1:
+            let newEnd = snapEightDirections ? snapLineEnd(from: start, to: point) : point
+            return (start, newEnd)
+        default:
+            return (start, end)
+        }
+    }
+
+    /// 使用拖动开始时锁定的对端锚点更新箭头/直线起终点
+    public static func updateLineWithAnchor(
+        anchor: CGPoint,
+        handleIndex: Int,
+        to point: CGPoint,
+        snapEightDirections: Bool
+    ) -> (start: CGPoint, end: CGPoint) {
+        let moved = snapEightDirections ? snapLineEnd(from: anchor, to: point) : point
+        return handleIndex == 0 ? (moved, anchor) : (anchor, moved)
+    }
 }
 
 public struct RGBAColor: Sendable, Equatable {

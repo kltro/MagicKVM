@@ -1231,4 +1231,67 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(DragRelayShelfLayout.formatTitle(for: ["a.txt"]), "a.txt")
         XCTAssertEqual(DragRelayShelfLayout.formatTitle(for: ["a.txt", "b.png", "c.pdf"]), "已收到 3 个文件")
     }
+
+    func testScreenshotAnnotationHandleResizeAndConstraints() {
+        let origin = CGPoint(x: 100, y: 100)
+        let end = CGPoint(x: 200, y: 160)
+        let corners = ScreenshotGeometry.rectCornerHandles(origin: origin, end: end)
+        XCTAssertEqual(corners, [
+            CGPoint(x: 100, y: 160), // 0: LT
+            CGPoint(x: 200, y: 160), // 1: RT
+            CGPoint(x: 200, y: 100), // 2: RB
+            CGPoint(x: 100, y: 100)  // 3: LB
+        ])
+
+        // 拖动右上角 (1)，左下角 (3: 100,100) 应保持固定锚点
+        let freeResize = ScreenshotGeometry.updateRectHandle(
+            origin: origin,
+            end: end,
+            handleIndex: 1,
+            to: CGPoint(x: 240, y: 190),
+            constrainSquare: false
+        )
+        XCTAssertEqual(freeResize.origin, CGPoint(x: 100, y: 100))
+        XCTAssertEqual(freeResize.end, CGPoint(x: 240, y: 190))
+
+        // 按住 Shift 锁定正方形：side = max(140, 90) = 140
+        let squareResize = ScreenshotGeometry.updateRectHandle(
+            origin: origin,
+            end: end,
+            handleIndex: 1,
+            to: CGPoint(x: 240, y: 190),
+            constrainSquare: true
+        )
+        XCTAssertEqual(squareResize.origin, CGPoint(x: 100, y: 100))
+        XCTAssertEqual(squareResize.end, CGPoint(x: 240, y: 240))
+
+        // 箭头起终点手柄拖动与 Shift 锁 8 方向
+        let lineMoveEnd = ScreenshotGeometry.updateLineHandle(
+            start: CGPoint(x: 10, y: 10),
+            end: CGPoint(x: 110, y: 10),
+            handleIndex: 1,
+            to: CGPoint(x: 110, y: 18),
+            snapEightDirections: true
+        )
+        XCTAssertEqual(lineMoveEnd.start, CGPoint(x: 10, y: 10))
+        XCTAssertEqual(lineMoveEnd.end, CGPoint(x: 110, y: 10))
+
+        // 角手柄跨过对角锚点连续两帧拖动：锚点必须严格保持初始对角 (100, 100) 不跳变
+        let fixedAnchor = corners[3] // (100, 100)
+        let frame1 = ScreenshotGeometry.updateRectWithAnchor(
+            anchor: fixedAnchor,
+            to: CGPoint(x: 60, y: 70),
+            constrainSquare: false
+        )
+        XCTAssertEqual(frame1.origin, CGPoint(x: 100, y: 100))
+        XCTAssertEqual(frame1.end, CGPoint(x: 60, y: 70))
+
+        let frame2 = ScreenshotGeometry.updateRectWithAnchor(
+            anchor: fixedAnchor,
+            to: CGPoint(x: 40, y: 50),
+            constrainSquare: false
+        )
+        XCTAssertEqual(frame2.origin, CGPoint(x: 100, y: 100))
+        XCTAssertEqual(frame2.end, CGPoint(x: 40, y: 50))
+    }
 }

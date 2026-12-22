@@ -918,5 +918,89 @@ fn test_restore_reconnect_target_cold_start_and_mdns_discovery() {
     let _ = std::fs::remove_dir_all(tmp);
 }
 
+#[test]
+fn test_annotation_geom_hit_test_translate_and_resize() {
+    use magic_kvm_core::annotation_geom::{
+        annotation_bounds, annotation_handles, hit_test_annotation, hit_test_annotation_handle,
+        translate_annotation, update_annotation_handle, AnnotationShape,
+    };
+
+    // 1. 空心矩形边框命中与内部不误命中
+    let mut rect = AnnotationShape::Rect {
+        x1: 100,
+        y1: 100,
+        x2: 260,
+        y2: 220,
+        color: 0x0000_00FF,
+        width: 4,
+    };
+    assert!(hit_test_annotation(&rect, 100, 150, 8), "左边框应命中");
+    assert!(!hit_test_annotation(&rect, 180, 160, 8), "空心矩形内部中心不应误命中");
+
+    // 平移矩形
+    translate_annotation(&mut rect, 20, -15);
+    assert_eq!(annotation_bounds(&rect), (118, 83, 282, 207));
+
+    // 角点手柄命中与 Shift 锁定正方形缩放
+    let handles = annotation_handles(&rect);
+    assert_eq!(handles, vec![(120, 85), (280, 85), (280, 205), (120, 205)]);
+    assert_eq!(hit_test_annotation_handle(&rect, 282, 203, 9), Some(2));
+    update_annotation_handle(&mut rect, 2, 320, 245, true);
+    assert_eq!(annotation_bounds(&rect), (118, 83, 322, 287));
+
+    // 角手柄跨过对角锚点连续两帧拖动：锚点保持初始 (120, 85) 不跳变
+    {
+        use magic_kvm_core::annotation_geom::{annotation_handle_anchor, update_annotation_handle_with_anchor};
+        let anchor = annotation_handle_anchor(&rect, 2).expect("handle 2 anchor");
+        assert_eq!(anchor, (120, 85));
+        update_annotation_handle_with_anchor(&mut rect, 2, anchor, 80, 55, false);
+        update_annotation_handle_with_anchor(&mut rect, 2, anchor, 60, 40, false);
+        assert_eq!(annotation_bounds(&rect), (58, 38, 122, 87));
+    }
+
+    // 2. 椭圆周长命中与内部不命中
+    let ellipse = AnnotationShape::Ellipse {
+        x1: 100,
+        y1: 100,
+        x2: 220,
+        y2: 180,
+        color: 0x0000_00FF,
+        width: 4,
+    };
+    assert!(hit_test_annotation(&ellipse, 160, 100, 8), "椭圆上顶点应命中");
+    assert!(!hit_test_annotation(&ellipse, 160, 140, 8), "椭圆正中心不应误命中");
+
+    // 3. 箭头线段命中与终点 Shift 锁 8 方向
+    let mut arrow = AnnotationShape::Arrow {
+        x1: 10,
+        y1: 20,
+        x2: 110,
+        y2: 20,
+        color: 0x00FF_0000,
+        width: 4,
+        has_arrowhead: true,
+    };
+    assert!(hit_test_annotation(&arrow, 60, 24, 8));
+    assert!(!hit_test_annotation(&arrow, 60, 60, 8));
+    update_annotation_handle(&mut arrow, 1, 110, 26, true);
+    assert_eq!(annotation_handles(&arrow), vec![(10, 20), (110, 20)]);
+
+    // 4. 文字框命中与平移
+    let mut txt = AnnotationShape::Text {
+        x: 50,
+        y: 80,
+        text: "Snipaste测试".into(),
+        color: 0x00FF_FFFF,
+        font_px: 20,
+    };
+    assert!(hit_test_annotation(&txt, 80, 92, 10));
+    assert!(!hit_test_annotation(&txt, 300, 92, 10));
+    translate_annotation(&mut txt, 15, 25);
+    if let AnnotationShape::Text { x, y, .. } = txt {
+        assert_eq!((x, y), (65, 105));
+    }
+}
+
+
 
 

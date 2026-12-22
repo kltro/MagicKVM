@@ -102,6 +102,9 @@ private enum DragMode {
     case creatingSelection(anchor: CGPoint)
     case movingSelection(lastPoint: CGPoint)
     case resizingHandle(index: Int) // 0..7 顺时针：TL, T, TR, R, BR, B, BL, L
+    case movingAnnotation(index: Int, lastPoint: CGPoint)
+    case resizingAnnotationHandle(index: Int, handleIndex: Int, anchor: CGPoint)
+    case movingActiveTextField(lastPoint: CGPoint)
     case drawingAnnotation
     case erasing
 }
@@ -315,6 +318,15 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var draftPoints: [CGPoint] = []
     private var erasedDuringCurrentStroke = false
 
+    // 选中 / 拖动 / 二次编辑标注状态
+    private var selectedAnnotationIndex: Int?
+    private var editingTextIndex: Int?
+    private var editingTextOriginalOrigin: CGPoint?
+    private var dragAnnotationSnapshot: [AnnotationItem]?
+    private var didMutateSelectedAnnotation: Bool = false
+    private var pendingTextClickIndex: Int?
+    private var dragStartRawPoint: CGPoint = .zero
+
     // 当前选中的工具、形状变体、颜色与线宽
     private var activeTool: AnnotationTool = .select
     private var lastShapeTool: AnnotationTool = .rect
@@ -422,12 +434,17 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingArea = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        hoverPoint = convert(event.locationInWindow, from: nil)
+        updateCursorForHover()
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -446,7 +463,14 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         switch event.keyCode {
         case 53: // Esc
-            onFinish?(.cancelled)
+            if selectedAnnotationIndex != nil {
+                selectedAnnotationIndex = nil
+                needsDisplay = true
+            } else {
+                onFinish?(.cancelled)
+            }
+        case 51, 117: // Delete / Forward Delete 删除选中标注
+            deleteSelectedAnnotationIfNeeded()
         case 36, 76: // Enter / Return
             if cmd {
                 commitAction(.shareToPeer)
@@ -467,22 +491,53 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             copyHoveredColorHex()
         case 1 where cmd: // Cmd+S 保存
             commitAction(.save)
-        case 123, 124, 125, 126: // 方向键精确微调选区
-            nudgeSelection(keyCode: event.keyCode, step: shift ? 10.0 : 1.0, resize: opt)
+        case 123, 124, 125, 126: // 方向键精确微调选中标注或选区
+            if selectedAnnotationIndex != nil && !opt {
+                nudgeSelectedAnnotation(keyCode: event.keyCode, step: shift ? 10.0 : 1.0)
+            } else {
+                nudgeSelection(keyCode: event.keyCode, step: shift ? 10.0 : 1.0, resize: opt)
+            }
         default:
             super.keyDown(with: event)
         }
     }
 
     override func flagsChanged(with event: NSEvent) {
-        if case .drawingAnnotation = dragMode {
-            updateDraftAnnotation(
-                currentPoint: lastDraftRawPoint,
-                shiftPressed: event.modifierFlags.contains(.shift)
-            )
+        let shiftPressed = event.modifierFlags.contains(.shift)
+        switch dragMode {
+        case .drawingAnnotation:
+            updateDraftAnnotation(currentPoint: lastDraftRawPoint, shiftPressed: shiftPressed)
             needsDisplay = true
+        case .resizingAnnotationHandle(let idx, let hIdx, let anchor):
+            if annotations.indices.contains(idx) {
+                annotations[idx] = annotations[idx].updatingHandle(at: hIdx, anchor: anchor, to: lastDraftRawPoint, shiftPressed: shiftPressed)
+                needsDisplay = true
+            }
+        default:
+            break
         }
         super.flagsChanged(with: event)
+    }
+
+    private func deleteSelectedAnnotationIfNeeded() {
+        guard let idx = selectedAnnotationIndex, annotations.indices.contains(idx) else { return }
+        pushAnnotationMutation {
+            annotations.remove(at: idx)
+        }
+        selectedAnnotationIndex = nil
+        refreshToolbarState()
+        updateCursorForHover()
+        needsDisplay = true
+    }
+
+    private func nudgeSelectedAnnotation(keyCode: UInt16, step: CGFloat) {
+        guard let idx = selectedAnnotationIndex, annotations.indices.contains(idx) else { return }
+        let dx: CGFloat = keyCode == 123 ? -step : (keyCode == 124 ? step : 0)
+        let dy: CGFloat = keyCode == 125 ? -step : (keyCode == 126 ? step : 0)
+        pushAnnotationMutation {
+            annotations[idx] = annotations[idx].translated(by: CGPoint(x: dx, y: dy))
+        }
+        needsDisplay = true
     }
 
     private func nudgeSelection(keyCode: UInt16, step: CGFloat, resize: Bool) {
@@ -513,7 +568,106 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
+    private static let fallbackDiagonalNWSECursor: NSCursor = makeFallbackDiagonalResizeCursor(nwse: true)
+    private static let fallbackDiagonalNESWCursor: NSCursor = makeFallbackDiagonalResizeCursor(nwse: false)
+
+    private static func makeFallbackDiagonalResizeCursor(nwse: Bool) -> NSCursor {
+        let size = NSSize(width: 20, height: 20)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let path = NSBezierPath()
+            if nwse {
+                // 左上 <-> 右下
+                path.move(to: NSPoint(x: 4, y: 16))
+                path.line(to: NSPoint(x: 16, y: 4))
+                path.move(to: NSPoint(x: 4, y: 16))
+                path.line(to: NSPoint(x: 10, y: 16))
+                path.move(to: NSPoint(x: 4, y: 16))
+                path.line(to: NSPoint(x: 4, y: 10))
+                path.move(to: NSPoint(x: 16, y: 4))
+                path.line(to: NSPoint(x: 10, y: 4))
+                path.move(to: NSPoint(x: 16, y: 4))
+                path.line(to: NSPoint(x: 16, y: 10))
+            } else {
+                // 右上 <-> 左下
+                path.move(to: NSPoint(x: 16, y: 16))
+                path.line(to: NSPoint(x: 4, y: 4))
+                path.move(to: NSPoint(x: 16, y: 16))
+                path.line(to: NSPoint(x: 10, y: 16))
+                path.move(to: NSPoint(x: 16, y: 16))
+                path.line(to: NSPoint(x: 16, y: 10))
+                path.move(to: NSPoint(x: 4, y: 4))
+                path.line(to: NSPoint(x: 10, y: 4))
+                path.move(to: NSPoint(x: 4, y: 4))
+                path.line(to: NSPoint(x: 4, y: 10))
+            }
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            NSColor.black.setStroke()
+            path.lineWidth = 3.4
+            path.stroke()
+            NSColor.white.setStroke()
+            path.lineWidth = 1.6
+            path.stroke()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 10, y: 10))
+    }
+
+    private static func diagonalResizeCursor(nwse: Bool) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            return NSCursor.frameResize(position: nwse ? .topLeft : .topRight, directions: .all)
+        }
+        return nwse ? fallbackDiagonalNWSECursor : fallbackDiagonalNESWCursor
+    }
+
+    private static func selectionHandleCursor(for handleIdx: Int) -> NSCursor {
+        switch handleIdx {
+        case 0, 4: return diagonalResizeCursor(nwse: true)
+        case 2, 6: return diagonalResizeCursor(nwse: false)
+        case 1, 5: return .resizeUpDown
+        case 3, 7: return .resizeLeftRight
+        default: return .crosshair
+        }
+    }
+
+    private static func annotationHandleCursor(for item: AnnotationItem, handleIdx: Int) -> NSCursor {
+        switch item {
+        case .rect, .ellipse:
+            return (handleIdx == 0 || handleIdx == 2)
+                ? diagonalResizeCursor(nwse: true)
+                : diagonalResizeCursor(nwse: false)
+        case .arrow, .pen, .highlighter, .mosaic, .text:
+            return .pointingHand
+        }
+    }
+
+    private func textEditDragRingContains(_ pt: CGPoint) -> Bool {
+        guard let field = activeTextField else { return false }
+        return field.frame.insetBy(dx: -10, dy: -10).contains(pt) && !field.frame.contains(pt)
+    }
+
     private func updateCursorForHover() {
+        switch dragMode {
+        case .movingSelection, .movingAnnotation, .movingActiveTextField:
+            NSCursor.closedHand.set()
+            return
+        case .resizingHandle(let idx):
+            Self.selectionHandleCursor(for: idx).set()
+            return
+        case .resizingAnnotationHandle(let idx, let hIdx, _):
+            if annotations.indices.contains(idx) {
+                Self.annotationHandleCursor(for: annotations[idx], handleIdx: hIdx).set()
+            } else {
+                NSCursor.crosshair.set()
+            }
+            return
+        case .creatingSelection, .drawingAnnotation, .erasing:
+            NSCursor.crosshair.set()
+            return
+        case .none:
+            break
+        }
+
         guard let hp = hoverPoint else {
             NSCursor.crosshair.set()
             return
@@ -526,17 +680,38 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             NSCursor.arrow.set()
             return
         }
+        if textEditDragRingContains(hp) {
+            NSCursor.openHand.set()
+            return
+        }
+        if let field = activeTextField, field.frame.contains(hp) {
+            NSCursor.iBeam.set()
+            return
+        }
         if let sel = selectionRect {
+            if activeTool != .eraser,
+               let selIdx = selectedAnnotationIndex,
+               annotations.indices.contains(selIdx),
+               let hIdx = AnnotationRenderer.hitTestControlHandle(of: annotations[selIdx], point: hp) {
+                Self.annotationHandleCursor(for: annotations[selIdx], handleIdx: hIdx).set()
+                return
+            }
             if let handleIdx = hitTestHandle(at: hp, selection: sel) {
-                switch handleIdx {
-                case 1, 5: NSCursor.resizeUpDown.set()
-                case 3, 7: NSCursor.resizeLeftRight.set()
-                default: NSCursor.crosshair.set()
-                }
+                Self.selectionHandleCursor(for: handleIdx).set()
+                return
+            }
+            if activeTool != .eraser,
+               sel.contains(hp),
+               annotations.lastIndex(where: { AnnotationRenderer.hitTest($0, point: hp) }) != nil {
+                NSCursor.openHand.set()
                 return
             }
             if activeTool == .select && sel.contains(hp) {
                 NSCursor.openHand.set()
+                return
+            }
+            if activeTool == .text && sel.contains(hp) {
+                NSCursor.iBeam.set()
                 return
             }
         }
@@ -545,9 +720,13 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     override func rightMouseDown(with event: NSEvent) {
         if activeTextField != nil {
-            activeTextField?.removeFromSuperview()
-            activeTextField = nil
-            window?.makeFirstResponder(self)
+            cancelActiveTextField()
+            return
+        }
+        if selectedAnnotationIndex != nil {
+            selectedAnnotationIndex = nil
+            updateCursorForHover()
+            needsDisplay = true
             return
         }
         // 右键逐级返回：标注工具 -> 清除当前选区恢复自动窗口捕获 -> 取消退出截图
@@ -565,6 +744,8 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             undoHistory.removeAll()
             redoHistory.removeAll()
             draftAnnotation = nil
+            selectedAnnotationIndex = nil
+            editingTextIndex = nil
             pendingWindowCandidate = nil
             hideToolbars()
             hoveredWindow = hoverPoint.flatMap { hitWindow(at: $0) }
@@ -580,8 +761,25 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let pt = alignPoint(rawPt)
         hoverPoint = pt
 
+        if textEditDragRingContains(rawPt) {
+            dragMode = .movingActiveTextField(lastPoint: pt)
+            NSCursor.closedHand.set()
+            return
+        }
+
         if activeTextField != nil {
             commitActiveTextField()
+        }
+
+        // 0. 优先检测双击已有文字标注（任何非橡皮擦模式下均可直接原地再编辑，不误触双击复制）
+        if event.clickCount == 2, activeTool != .eraser,
+           let sel = selectionRect, sel.contains(rawPt),
+           let textIdx = annotations.lastIndex(where: {
+               if case .text = $0 { return AnnotationRenderer.hitTest($0, point: rawPt) }
+               return false
+           }) {
+            beginEditingTextAnnotation(at: textIdx)
+            return
         }
 
         if event.clickCount == 2, let sel = selectionRect, sel.contains(pt), activeTool == .select {
@@ -591,6 +789,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         guard let sel = selectionRect else {
             hideToolbars()
+            selectedAnnotationIndex = nil
             pendingWindowCandidate = hitWindow(at: rawPt)?.rect
             pendingClickAnchor = rawPt
             dragMode = .creatingSelection(anchor: pt)
@@ -598,16 +797,35 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
+        // 1. 优先命中当前选中标注的控制手柄（角点 / 箭头端点缩放）
+        if activeTool != .eraser,
+           let selIdx = selectedAnnotationIndex,
+           annotations.indices.contains(selIdx),
+           let hIdx = AnnotationRenderer.hitTestControlHandle(of: annotations[selIdx], point: rawPt),
+           let anchor = annotations[selIdx].controlHandleAnchor(at: hIdx) {
+            dragAnnotationSnapshot = annotations
+            didMutateSelectedAnnotation = false
+            lastDraftRawPoint = pt
+            dragMode = .resizingAnnotationHandle(index: selIdx, handleIndex: hIdx, anchor: anchor)
+            Self.annotationHandleCursor(for: annotations[selIdx], handleIdx: hIdx).set()
+            needsDisplay = true
+            return
+        }
+
+        // 2. 命中选区 8 方向外框手柄
         if let handleIdx = hitTestHandle(at: rawPt, selection: sel) {
             hideToolbars()
+            selectedAnnotationIndex = nil
             pendingWindowCandidate = nil
             dragMode = .resizingHandle(index: handleIdx)
+            Self.selectionHandleCursor(for: handleIdx).set()
             return
         }
 
         if !sel.contains(rawPt) && annotations.isEmpty && activeTool == .select {
             hideToolbars()
             selectionRect = nil
+            selectedAnnotationIndex = nil
             pendingWindowCandidate = hitWindow(at: rawPt)?.rect
             pendingClickAnchor = rawPt
             dragMode = .creatingSelection(anchor: pt)
@@ -615,19 +833,46 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        guard sel.contains(rawPt) else { return }
+        guard sel.contains(rawPt) else {
+            if selectedAnnotationIndex != nil {
+                selectedAnnotationIndex = nil
+                needsDisplay = true
+            }
+            return
+        }
+
+        // 3. 橡皮擦模式优先擦除
+        if activeTool == .eraser {
+            selectedAnnotationIndex = nil
+            dragMode = .erasing
+            erasedDuringCurrentStroke = false
+            eraseAnnotations(at: rawPt)
+            return
+        }
+
+        // 4. 非橡皮擦模式下命中任意已有标注 -> 选中并可直接拖动位置（文字工具下单击文字松手未拖则原地编辑）
+        if let hitIdx = annotations.lastIndex(where: { AnnotationRenderer.hitTest($0, point: rawPt) }) {
+            selectedAnnotationIndex = hitIdx
+            dragAnnotationSnapshot = annotations
+            didMutateSelectedAnnotation = false
+            dragStartRawPoint = rawPt
+            if activeTool == .text, case .text = annotations[hitIdx] {
+                pendingTextClickIndex = hitIdx
+            } else {
+                pendingTextClickIndex = nil
+            }
+            dragMode = .movingAnnotation(index: hitIdx, lastPoint: pt)
+            NSCursor.closedHand.set()
+            needsDisplay = true
+            return
+        }
+
+        selectedAnnotationIndex = nil
 
         if activeTool == .select {
             hideToolbars()
             dragMode = .movingSelection(lastPoint: pt)
             NSCursor.closedHand.set()
-            return
-        }
-
-        if activeTool == .eraser {
-            dragMode = .erasing
-            erasedDuringCurrentStroke = false
-            eraseAnnotations(at: rawPt)
             return
         }
 
@@ -677,6 +922,43 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             let rawResized = resizedRect(sel, handleIndex: idx, to: pt)
             selectionRect = AnnotationRenderer.alignRectToPixelGrid(rawResized, scale: captured.backingScaleFactor)
             needsDisplay = true
+        case .movingAnnotation(let idx, let last):
+            guard annotations.indices.contains(idx) else { return }
+            if pendingTextClickIndex != nil {
+                if hypot(rawPt.x - dragStartRawPoint.x, rawPt.y - dragStartRawPoint.y) < 3.0 {
+                    return
+                }
+                pendingTextClickIndex = nil
+            }
+            let dx = pt.x - last.x
+            let dy = pt.y - last.y
+            if abs(dx) > 0.01 || abs(dy) > 0.01 {
+                annotations[idx] = annotations[idx].translated(by: CGPoint(x: dx, y: dy))
+                didMutateSelectedAnnotation = true
+                dragMode = .movingAnnotation(index: idx, lastPoint: pt)
+                needsDisplay = true
+            }
+        case .resizingAnnotationHandle(let idx, let hIdx, let anchor):
+            guard annotations.indices.contains(idx) else { return }
+            lastDraftRawPoint = pt
+            annotations[idx] = annotations[idx].updatingHandle(at: hIdx, anchor: anchor, to: pt, shiftPressed: shiftPressed)
+            didMutateSelectedAnnotation = true
+            needsDisplay = true
+        case .movingActiveTextField(let last):
+            guard let field = activeTextField else { return }
+            let dx = pt.x - last.x
+            let dy = pt.y - last.y
+            if abs(dx) > 0.01 || abs(dy) > 0.01 {
+                var frame = field.frame
+                frame.origin.x = min(max(8, frame.origin.x + dx), max(8, bounds.width - frame.width - 8))
+                frame.origin.y = min(max(8, frame.origin.y + dy), max(8, bounds.height - frame.height - 8))
+                field.frame = frame
+                let newOrigin = CGPoint(x: frame.origin.x + 4, y: frame.origin.y + 4)
+                activeTextPosition = newOrigin
+                editingTextOriginalOrigin = newOrigin
+                dragMode = .movingActiveTextField(lastPoint: pt)
+                needsDisplay = true
+            }
         case .drawingAnnotation:
             lastDraftRawPoint = pt
             draftPoints.append(pt)
@@ -711,11 +993,46 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
                 selectionRect = nil
                 hideToolbars()
             }
+        case .movingAnnotation:
+            let clickEditIdx = pendingTextClickIndex
+            pendingTextClickIndex = nil
+            if didMutateSelectedAnnotation, let snap = dragAnnotationSnapshot {
+                undoHistory.append(snap)
+                redoHistory.removeAll()
+                refreshToolbarState()
+            } else if let textIdx = clickEditIdx {
+                dragAnnotationSnapshot = nil
+                didMutateSelectedAnnotation = false
+                dragMode = .none
+                beginEditingTextAnnotation(at: textIdx)
+                updateCursorForHover()
+                needsDisplay = true
+                return
+            }
+            dragAnnotationSnapshot = nil
+            didMutateSelectedAnnotation = false
+        case .resizingAnnotationHandle:
+            if didMutateSelectedAnnotation, let snap = dragAnnotationSnapshot {
+                undoHistory.append(snap)
+                redoHistory.removeAll()
+                refreshToolbarState()
+            }
+            dragAnnotationSnapshot = nil
+            didMutateSelectedAnnotation = false
+        case .movingActiveTextField:
+            if let field = activeTextField {
+                window?.makeFirstResponder(field)
+                if let tv = window?.fieldEditor(false, for: field) as? NSTextView {
+                    let end = (tv.string as NSString).length
+                    tv.setSelectedRange(NSRange(location: end, length: 0))
+                }
+            }
         case .drawingAnnotation:
             if let item = draftAnnotation {
                 pushAnnotationMutation {
                     annotations.append(item)
                 }
+                selectedAnnotationIndex = annotations.count - 1
                 draftAnnotation = nil
                 refreshToolbarState()
             }
@@ -797,10 +1114,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 3. 选区内绘制所有标注与当前草稿
+        // 3. 选区内绘制所有标注与当前草稿（正在原地编辑的文字隐藏底层旧图）
         ctx.saveGState()
         ctx.clip(to: sel)
-        for item in annotations {
+        for (idx, item) in annotations.enumerated() {
+            if editingTextIndex == idx { continue }
             AnnotationRenderer.drawPreviewAnnotation(
                 item,
                 in: ctx,
@@ -815,6 +1133,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
                 sourceCGImage: captured.cgImage,
                 viewSize: bounds.size
             )
+        }
+        if let selIdx = selectedAnnotationIndex,
+           annotations.indices.contains(selIdx),
+           editingTextIndex != selIdx {
+            AnnotationRenderer.drawSelectionOverlay(for: annotations[selIdx], in: ctx)
         }
         ctx.restoreGState()
 
@@ -833,6 +1156,20 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             ctx.strokeEllipse(in: handleRect)
         }
         ctx.restoreGState()
+
+        // 4.5 文字输入态外围蓝虚线拖动手柄环（不受选区裁切，始终可见）
+        if let field = activeTextField {
+            let ringRect = field.frame.insetBy(dx: -7.0, dy: -7.0)
+            ctx.saveGState()
+            ctx.setFillColor(NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 0.14).cgColor)
+            ctx.fill(ringRect)
+            ctx.setStrokeColor(snipBlue)
+            ctx.setLineWidth(1.5)
+            ctx.setLineDash(phase: 0, lengths: [4.0, 3.0])
+            ctx.stroke(ringRect)
+            ctx.setLineDash(phase: 0, lengths: [])
+            ctx.restoreGState()
+        }
 
         // 5. Snipaste 同款左上角尺寸胶囊（W × H pt）
         let ptW = Int(sel.width.rounded())
@@ -1330,6 +1667,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func onTapShapeGroup() {
+        commitActiveTextField()
         if activeTool == .rect || activeTool == .ellipse {
             activeTool = .select
         } else {
@@ -1342,6 +1680,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func onSelectShapeVariant(_ sender: NSButton) {
+        commitActiveTextField()
         switch sender.tag {
         case 0:
             activeTool = .rect
@@ -1369,6 +1708,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func onSelectArrowVariant(_ sender: NSButton) {
+        commitActiveTextField()
         activeTool = .arrow
         activeArrowHasHead = (sender.tag == 0)
         refreshToolbarState()
@@ -1378,6 +1718,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func onSelectDrawTool(_ sender: NSButton) {
+        commitActiveTextField()
         let drawTools: [AnnotationTool] = [.arrow, .pen, .highlighter, .mosaic, .text, .eraser]
         guard sender.tag >= 0, sender.tag < drawTools.count else { return }
         let tapped = drawTools[sender.tag]
@@ -1400,6 +1741,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
                 typing[.foregroundColor] = activeColor.nsColor
                 tv.typingAttributes = typing
             }
+        } else if let idx = selectedAnnotationIndex, annotations.indices.contains(idx) {
+            pushAnnotationMutation {
+                annotations[idx] = annotations[idx].updatingColor(activeColor)
+            }
+            needsDisplay = true
         }
         refreshToolbarState()
     }
@@ -1408,16 +1754,34 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let widths: [CGFloat] = [2.0, 4.0, 7.5]
         guard sender.tag >= 0, sender.tag < widths.count else { return }
         activeLineWidth = widths[sender.tag]
-        if activeTool == .text || activeTextField != nil {
+        let isEditingOrSelectedText: Bool = {
+            if activeTool == .text || activeTextField != nil { return true }
+            if let idx = selectedAnnotationIndex, annotations.indices.contains(idx),
+               case .text = annotations[idx] { return true }
+            return false
+        }()
+        if isEditingOrSelectedText {
             let textPresets: [CGFloat] = [16.0, 22.0, 32.0]
             applyTextFontSize(textPresets[sender.tag])
             return
         }
+        if let idx = selectedAnnotationIndex, annotations.indices.contains(idx) {
+            pushAnnotationMutation {
+                annotations[idx] = annotations[idx].updatingLineWidth(activeLineWidth)
+            }
+            needsDisplay = true
+        }
         refreshToolbarState()
     }
 
-    @objc private func onUndo() { undoLastAnnotation() }
-    @objc private func onRedo() { redoLastAnnotation() }
+    @objc private func onUndo() {
+        commitActiveTextField()
+        undoLastAnnotation()
+    }
+    @objc private func onRedo() {
+        commitActiveTextField()
+        redoLastAnnotation()
+    }
     @objc private func onSave() { commitAction(.save) }
     @objc private func onPin() { commitAction(.pin) }
     @objc private func onShare() { commitAction(.shareToPeer) }
@@ -1428,6 +1792,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         guard let prev = undoHistory.popLast() else { return }
         redoHistory.append(annotations)
         annotations = prev
+        if let idx = selectedAnnotationIndex, !annotations.indices.contains(idx) {
+            selectedAnnotationIndex = nil
+        }
         refreshToolbarState()
         needsDisplay = true
     }
@@ -1436,6 +1803,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         guard let next = redoHistory.popLast() else { return }
         undoHistory.append(annotations)
         annotations = next
+        if let idx = selectedAnnotationIndex, !annotations.indices.contains(idx) {
+            selectedAnnotationIndex = nil
+        }
         refreshToolbarState()
         needsDisplay = true
     }
@@ -1443,7 +1813,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     // MARK: - 文字批注输入与滚轮字号调节
 
     func handleScrollWheelIfNeeded(_ event: NSEvent) -> Bool {
-        guard activeTool == .text || activeTextField != nil else {
+        let isSelectedText: Bool = {
+            if let idx = selectedAnnotationIndex, annotations.indices.contains(idx),
+               case .text = annotations[idx] { return true }
+            return false
+        }()
+        guard activeTool == .text || activeTextField != nil || isSelectedText else {
             return false
         }
         var steps = 0
@@ -1486,6 +1861,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
                 tv.typingAttributes = typing
             }
             updateActiveTextFieldFrame()
+        } else if let idx = selectedAnnotationIndex, annotations.indices.contains(idx),
+                  case .text = annotations[idx] {
+            pushAnnotationMutation {
+                annotations[idx] = annotations[idx].updatingFontSize(newSize)
+            }
+            needsDisplay = true
         }
         refreshToolbarState()
         if let sel = selectionRect {
@@ -1500,32 +1881,70 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let sample = field.stringValue.isEmpty ? (field.placeholderString ?? "输入文字") : field.stringValue
         let textW = (sample as NSString).size(withAttributes: [.font: font]).width
         let h = max(30, ceil(fontSize * 1.45) + 10)
-        let x = min(max(4, activeTextClickPoint.x), max(4, bounds.width - 140))
-        let maxAvailW = max(140, bounds.width - x - 8)
-        let w = min(maxAvailW, max(240, ceil(textW + fontSize * 1.6 + 36)))
-        var y = activeTextClickPoint.y - h * 0.5
-        y = min(max(4, y), max(4, bounds.height - h - 4))
-        field.frame = NSRect(x: x, y: y, width: w, height: h)
-        activeTextPosition = CGPoint(x: x + 4, y: y + 4)
+        if let orig = editingTextOriginalOrigin {
+            let x = min(max(4, orig.x - 4), max(4, bounds.width - 140))
+            let maxAvailW = max(140, bounds.width - x - 8)
+            let w = min(maxAvailW, max(160, ceil(textW + fontSize * 1.6 + 36)))
+            let y = min(max(4, orig.y - 4), max(4, bounds.height - h - 4))
+            field.frame = NSRect(x: x, y: y, width: w, height: h)
+            activeTextPosition = orig
+        } else {
+            let x = min(max(4, activeTextClickPoint.x), max(4, bounds.width - 140))
+            let maxAvailW = max(140, bounds.width - x - 8)
+            let w = min(maxAvailW, max(240, ceil(textW + fontSize * 1.6 + 36)))
+            var y = activeTextClickPoint.y - h * 0.5
+            y = min(max(4, y), max(4, bounds.height - h - 4))
+            field.frame = NSRect(x: x, y: y, width: w, height: h)
+            activeTextPosition = CGPoint(x: x + 4, y: y + 4)
+        }
+        needsDisplay = true
     }
 
     private func beginTextInput(at point: CGPoint) {
         commitActiveTextField()
+        editingTextIndex = nil
+        editingTextOriginalOrigin = nil
         activeTextClickPoint = point
+        createAndShowTextField(initialText: "")
+    }
+
+    private func beginEditingTextAnnotation(at index: Int) {
+        guard annotations.indices.contains(index),
+              case .text(let content, let position, let color, let fontSize) = annotations[index] else {
+            return
+        }
+        commitActiveTextField()
+        editingTextIndex = index
+        editingTextOriginalOrigin = position
+        selectedAnnotationIndex = index
+        activeColor = color
+        activeTextFontSize = fontSize
+        activeTextClickPoint = position
+        createAndShowTextField(initialText: content)
+        refreshToolbarState()
+        needsDisplay = true
+    }
+
+    private func createAndShowTextField(initialText: String) {
         let font = NSFont.systemFont(ofSize: activeTextFontSize, weight: .semibold)
-        let field = NSTextField(frame: NSRect(x: point.x, y: point.y - 16, width: 260, height: 32))
+        let field = NSTextField(frame: NSRect(x: activeTextClickPoint.x, y: activeTextClickPoint.y - 16, width: 260, height: 32))
         field.appearance = NSAppearance(named: .darkAqua)
-        field.isBordered = true
-        field.bezelStyle = .roundedBezel
-        field.backgroundColor = NSColor.black.withAlphaComponent(0.78)
+        field.isBordered = false
+        field.focusRingType = .none
+        field.drawsBackground = true
+        field.backgroundColor = NSColor.black.withAlphaComponent(0.72)
         field.textColor = activeColor.nsColor
         field.font = font
-        field.placeholderString = "输入文字（滚轮调字号，回车确认）"
+        field.stringValue = initialText
+        field.placeholderString = "输入文字（拖边框可移动，回车确认）"
         field.delegate = self
         addSubview(field)
         activeTextField = field
         updateActiveTextFieldFrame()
         window?.makeFirstResponder(field)
+        if !initialText.isEmpty, let tv = window?.fieldEditor(false, for: field) as? NSTextView {
+            tv.selectAll(nil)
+        }
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -1538,28 +1957,59 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             return true
         }
         if commandSelector == #selector(cancelOperation(_:)) {
-            activeTextField?.removeFromSuperview()
-            activeTextField = nil
-            window?.makeFirstResponder(self)
+            cancelActiveTextField()
             return true
         }
         return false
+    }
+
+    private func cancelActiveTextField() {
+        activeTextField?.removeFromSuperview()
+        activeTextField = nil
+        editingTextIndex = nil
+        editingTextOriginalOrigin = nil
+        window?.makeFirstResponder(self)
+        updateCursorForHover()
+        needsDisplay = true
     }
 
     private func commitActiveTextField() {
         guard let field = activeTextField else { return }
         let text = field.stringValue.trimmingCharacters(in: .newlines)
         let fontSize = activeTextFontSize
+        let editIdx = editingTextIndex
         field.removeFromSuperview()
         activeTextField = nil
+        editingTextIndex = nil
+        editingTextOriginalOrigin = nil
         window?.makeFirstResponder(self)
-        if !text.isEmpty {
-            pushAnnotationMutation {
-                annotations.append(.text(content: text, position: activeTextPosition, color: activeColor, fontSize: fontSize))
+
+        if let idx = editIdx, annotations.indices.contains(idx) {
+            if text.isEmpty {
+                pushAnnotationMutation {
+                    annotations.remove(at: idx)
+                }
+                selectedAnnotationIndex = nil
+            } else {
+                let updated = AnnotationItem.text(content: text, position: activeTextPosition, color: activeColor, fontSize: fontSize)
+                if annotations[idx] != updated {
+                    pushAnnotationMutation {
+                        annotations[idx] = updated
+                    }
+                }
+                selectedAnnotationIndex = idx
             }
             refreshToolbarState()
             needsDisplay = true
+        } else if !text.isEmpty {
+            pushAnnotationMutation {
+                annotations.append(.text(content: text, position: activeTextPosition, color: activeColor, fontSize: fontSize))
+            }
+            selectedAnnotationIndex = annotations.count - 1
+            refreshToolbarState()
+            needsDisplay = true
         }
+        updateCursorForHover()
     }
 
     // MARK: - 导出并回调结果
@@ -1691,6 +2141,15 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             if rect.insetBy(dx: -4, dy: -4).contains(pt) {
                 return idx
             }
+        }
+        let tol: CGFloat = 5.0
+        if pt.x >= selection.minX - tol && pt.x <= selection.maxX + tol {
+            if abs(pt.y - selection.maxY) <= tol { return 1 }
+            if abs(pt.y - selection.minY) <= tol { return 5 }
+        }
+        if pt.y >= selection.minY - tol && pt.y <= selection.maxY + tol {
+            if abs(pt.x - selection.maxX) <= tol { return 3 }
+            if abs(pt.x - selection.minX) <= tol { return 7 }
         }
         return nil
     }

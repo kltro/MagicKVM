@@ -11,26 +11,37 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, InvalidateRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject,
     SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, CLEARTYPE_QUALITY, DIB_RGB_COLORS, HALFTONE, HDC,
-    HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    HGDIOBJ, PAINTSTRUCT, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
+    AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, EnumWindows, GetCursorPos, GetForegroundWindow, GetParent, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, LoadCursorW,
+    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, HTCAPTION,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus};
 
+use crate::annotation_geom::{
+    annotation_bounds, annotation_handle_anchor, annotation_handles, constrain_square_end,
+    hit_test_annotation, hit_test_annotation_handle, measure_text_approx, snap_line_end,
+    translate_annotation, update_annotation_handle_with_anchor, AnnotationShape,
+};
 use crate::canvas_ui::{PixelCanvas, SnipIcon};
 use crate::protocol::ScreenBounds;
+
+const WM_APP_TEXT_COMMIT: u32 = WM_APP + 301;
+const WM_APP_TEXT_CANCEL: u32 = WM_APP + 302;
+static ORIG_EDIT_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinTool {
@@ -58,17 +69,6 @@ const COLOR_PRESETS: [(u32, &str); 8] = [
 
 const WIDTH_PRESETS: [(i32, &str); 3] = [(2, "细"), (4, "中"), (8, "粗")];
 
-#[derive(Clone)]
-enum WinAnnotation {
-    Rect { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
-    Ellipse { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
-    Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32, has_arrowhead: bool },
-    Pen { pts: Vec<(i32, i32)>, color: u32, width: i32 },
-    Highlighter { pts: Vec<(i32, i32)>, color: u32, width: i32 },
-    Mosaic { pts: Vec<(i32, i32)>, radius: i32 },
-    Text { x: i32, y: i32, text: String, color: u32, font_px: i32 },
-}
-
 pub struct SnipCallbacks {
     pub on_copy_png: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     pub on_copy_color: Arc<dyn Fn(String) + Send + Sync>,
@@ -84,6 +84,9 @@ enum DragMode {
     Creating { ax: i32, ay: i32 },
     Moving { lx: i32, ly: i32 },
     Resizing { handle: usize },
+    MovingAnnotation { idx: usize, lx: i32, ly: i32 },
+    ResizingAnnotationHandle { idx: usize, handle: usize, anchor: (i32, i32) },
+    MovingTextEdit { lx: i32, ly: i32 },
     Drawing,
     Erasing,
 }
@@ -131,14 +134,20 @@ struct SnipOverlayState {
     color_idx: usize,
     width_idx: usize,
     text_font_px: i32,
-    annotations: Vec<WinAnnotation>,
-    undo_history: Vec<Vec<WinAnnotation>>,
-    redo_history: Vec<Vec<WinAnnotation>>,
+    annotations: Vec<AnnotationShape>,
+    undo_history: Vec<Vec<AnnotationShape>>,
+    redo_history: Vec<Vec<AnnotationShape>>,
     erased_in_stroke: bool,
-    draft: Option<WinAnnotation>,
+    draft: Option<AnnotationShape>,
     draft_x0: i32,
     draft_y0: i32,
     draft_pts: Vec<(i32, i32)>,
+    selected_annotation: Option<usize>,
+    editing_text_index: Option<usize>,
+    drag_ann_snapshot: Option<Vec<AnnotationShape>>,
+    drag_ann_moved: bool,
+    drag_ann_start: (i32, i32),
+    pending_text_click_idx: Option<usize>,
     toolbar_items: Vec<ToolbarButtonRect>,
     toolbar_separators: Vec<(i32, i32, i32)>,
     toolbar_rect: RECT,
@@ -148,6 +157,8 @@ struct SnipOverlayState {
     text_edit_font: HGDIOBJ,
     text_anchor_x: i32,
     text_anchor_y: i32,
+    text_box_w: i32,
+    text_box_h: i32,
     callbacks: SnipCallbacks,
 }
 
@@ -226,6 +237,12 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         draft_x0: 0,
         draft_y0: 0,
         draft_pts: Vec::new(),
+        selected_annotation: None,
+        editing_text_index: None,
+        drag_ann_snapshot: None,
+        drag_ann_moved: false,
+        drag_ann_start: (0, 0),
+        pending_text_click_idx: None,
         toolbar_items: Vec::new(),
         toolbar_separators: Vec::new(),
         toolbar_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
@@ -235,6 +252,8 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         text_edit_font: std::ptr::null_mut(),
         text_anchor_x: 0,
         text_anchor_y: 0,
+        text_box_w: 0,
+        text_box_h: 0,
         callbacks,
     });
 
@@ -413,17 +432,85 @@ unsafe extern "system" fn snip_wnd_proc(
                 let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
                 let guard = cell.lock().unwrap();
                 if let Some((_, st)) = guard.as_ref() {
-                    if let Some(sel) = st.selection {
+                    let cid = match st.drag_mode {
+                        DragMode::Moving { .. }
+                        | DragMode::MovingAnnotation { .. }
+                        | DragMode::MovingTextEdit { .. } => Some(IDC_SIZEALL),
+                        DragMode::Resizing { handle } => Some(match handle {
+                            0 | 4 => IDC_SIZENWSE,
+                            2 | 6 => IDC_SIZENESW,
+                            1 | 5 => IDC_SIZENS,
+                            3 | 7 => IDC_SIZEWE,
+                            _ => IDC_CROSS,
+                        }),
+                        DragMode::ResizingAnnotationHandle { idx, handle, .. } => {
+                            let ann_cid = st.annotations.get(idx).map(|ann| match ann {
+                                AnnotationShape::Rect { .. } | AnnotationShape::Ellipse { .. } => {
+                                    if handle == 0 || handle == 2 {
+                                        IDC_SIZENWSE
+                                    } else {
+                                        IDC_SIZENESW
+                                    }
+                                }
+                                _ => IDC_HAND,
+                            });
+                            Some(ann_cid.unwrap_or(IDC_CROSS))
+                        }
+                        DragMode::Creating { .. } | DragMode::Drawing | DragMode::Erasing => Some(IDC_CROSS),
+                        DragMode::None => None,
+                    };
+                    if let Some(id) = cid {
+                        LoadCursorW(std::ptr::null_mut(), id)
+                    } else if let Some(sel) = st.selection {
                         let in_sec = st.secondary_rect.map(|r| point_in_rect(&r, st.hover_x, st.hover_y)).unwrap_or(false);
-                        if point_in_rect(&st.toolbar_rect, st.hover_x, st.hover_y)
-                            || in_sec
-                            || hit_test_handle(sel, st.hover_x, st.hover_y).is_some()
-                        {
+                        if point_in_rect(&st.toolbar_rect, st.hover_x, st.hover_y) || in_sec {
                             LoadCursorW(std::ptr::null_mut(), IDC_HAND)
+                        } else if text_edit_drag_ring_contains(st, st.hover_x, st.hover_y) {
+                            LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL)
+                        } else if let Some((ann, h_idx)) = (st.active_tool != WinTool::Eraser)
+                            .then(|| {
+                                st.selected_annotation
+                                    .and_then(|idx| st.annotations.get(idx))
+                                    .and_then(|ann| {
+                                        hit_test_annotation_handle(ann, st.hover_x, st.hover_y, 9)
+                                            .map(|h| (ann, h))
+                                    })
+                            })
+                            .flatten()
+                        {
+                            let cid = match ann {
+                                AnnotationShape::Rect { .. } | AnnotationShape::Ellipse { .. } => {
+                                    if h_idx == 0 || h_idx == 2 {
+                                        IDC_SIZENWSE
+                                    } else {
+                                        IDC_SIZENESW
+                                    }
+                                }
+                                _ => IDC_HAND,
+                            };
+                            LoadCursorW(std::ptr::null_mut(), cid)
+                        } else if let Some(h_idx) = hit_test_handle(sel, st.hover_x, st.hover_y) {
+                            let cid = match h_idx {
+                                0 | 4 => IDC_SIZENWSE,
+                                2 | 6 => IDC_SIZENESW,
+                                1 | 5 => IDC_SIZENS,
+                                3 | 7 => IDC_SIZEWE,
+                                _ => IDC_CROSS,
+                            };
+                            LoadCursorW(std::ptr::null_mut(), cid)
+                        } else if st.active_tool != WinTool::Eraser
+                            && point_in_rect(&sel, st.hover_x, st.hover_y)
+                            && st.annotations.iter().any(|a| hit_test_annotation(a, st.hover_x, st.hover_y, 10))
+                        {
+                            LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL)
                         } else if st.active_tool == WinTool::Select
                             && point_in_rect(&sel, st.hover_x, st.hover_y)
                         {
                             LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL)
+                        } else if st.active_tool == WinTool::Text
+                            && point_in_rect(&sel, st.hover_x, st.hover_y)
+                        {
+                            LoadCursorW(std::ptr::null_mut(), IDC_IBEAM)
                         } else {
                             LoadCursorW(std::ptr::null_mut(), IDC_CROSS)
                         }
@@ -470,19 +557,89 @@ unsafe extern "system" fn snip_wnd_proc(
         WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let should_copy = {
+            enum DblClickResult {
+                None,
+                EditedText,
+                CopySelection,
+            }
+            let result = {
                 let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
-                let guard = cell.lock().unwrap();
-                if let Some((_, st)) = guard.as_ref() {
-                    st.active_tool == WinTool::Select
+                let mut guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_mut() {
+                    let in_sec = st.secondary_rect.map(|r| point_in_rect(&r, x, y)).unwrap_or(false);
+                    let in_bar = point_in_rect(&st.toolbar_rect, x, y) || in_sec;
+                    if !in_bar
+                        && !text_edit_drag_ring_contains(st, x, y)
+                        && st.active_tool != WinTool::Eraser
                         && st.selection.map(|r| point_in_rect(&r, x, y)).unwrap_or(false)
-                        && !point_in_rect(&st.toolbar_rect, x, y)
+                    {
+                        if let Some(t_idx) = st.annotations.iter().rposition(|a| {
+                            matches!(a, AnnotationShape::Text { .. }) && hit_test_annotation(a, x, y, 10)
+                        }) {
+                            begin_text_edit_existing(hwnd, st, t_idx);
+                            DblClickResult::EditedText
+                        } else if st.active_tool == WinTool::Select {
+                            DblClickResult::CopySelection
+                        } else {
+                            DblClickResult::None
+                        }
+                    } else {
+                        DblClickResult::None
+                    }
+                } else {
+                    DblClickResult::None
+                }
+            };
+            match result {
+                DblClickResult::EditedText => {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                DblClickResult::CopySelection => {
+                    handle_overlay_action(hwnd, Some(ToolbarAction::Copy));
+                }
+                DblClickResult::None => {}
+            }
+            0
+        }
+        WM_APP_TEXT_COMMIT => {
+            let need_repaint = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let mut guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_mut() {
+                    if !st.text_edit_hwnd.is_null() {
+                        commit_text_edit(st);
+                        let _ = SetFocus(hwnd);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
             };
-            if should_copy {
-                handle_overlay_action(hwnd, Some(ToolbarAction::Copy));
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_APP_TEXT_CANCEL => {
+            let need_repaint = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let mut guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_mut() {
+                    if !st.text_edit_hwnd.is_null() {
+                        cancel_text_edit(st);
+                        let _ = SetFocus(hwnd);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
@@ -491,7 +648,7 @@ unsafe extern "system" fn snip_wnd_proc(
                 let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
                 let mut guard = cell.lock().unwrap();
                 if let Some((_, st)) = guard.as_mut() {
-                    on_snip_lbutton_up(st);
+                    on_snip_lbutton_up(hwnd, st);
                     true
                 } else {
                     false
@@ -508,7 +665,14 @@ unsafe extern "system" fn snip_wnd_proc(
                 let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
                 let mut guard = cell.lock().unwrap();
                 if let Some((_, st)) = guard.as_mut() {
-                    if st.active_tool != WinTool::Select {
+                    if !st.text_edit_hwnd.is_null() {
+                        cancel_text_edit(st);
+                        let _ = SetFocus(hwnd);
+                        true
+                    } else if st.selected_annotation.is_some() {
+                        st.selected_annotation = None;
+                        true
+                    } else if st.active_tool != WinTool::Select {
                         st.active_tool = WinTool::Select;
                         if let Some(sel) = st.selection {
                             rebuild_toolbar_layout(st, sel);
@@ -520,6 +684,8 @@ unsafe extern "system" fn snip_wnd_proc(
                         st.undo_history.clear();
                         st.redo_history.clear();
                         st.draft = None;
+                        st.selected_annotation = None;
+                        st.editing_text_index = None;
                         st.toolbar_items.clear();
                         st.toolbar_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                         st.secondary_rect = None;
@@ -543,7 +709,7 @@ unsafe extern "system" fn snip_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam as u16;
             if vk == 0x10 {
-                // VK_SHIFT 按下时实时重算正在绘制的直线/正方形约束
+                // VK_SHIFT 按下时实时重算正在绘制/缩放的直线或正方形约束
                 let need_repaint = {
                     let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
                     let mut guard = cell.lock().unwrap();
@@ -551,6 +717,13 @@ unsafe extern "system" fn snip_wnd_proc(
                         if matches!(st.drag_mode, DragMode::Drawing) {
                             update_draft_annotation(st, st.hover_x, st.hover_y, true);
                             true
+                        } else if let DragMode::ResizingAnnotationHandle { idx, handle, anchor } = st.drag_mode {
+                            if let Some(ann) = st.annotations.get_mut(idx) {
+                                update_annotation_handle_with_anchor(ann, handle, anchor, st.hover_x, st.hover_y, true);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
@@ -562,6 +735,102 @@ unsafe extern "system" fn snip_wnd_proc(
                     let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 return 0;
+            }
+            // Esc：先取消文字编辑 -> 取消标注选中 -> 退出截图
+            if vk == 0x1B {
+                let handled = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if !st.text_edit_hwnd.is_null() {
+                            cancel_text_edit(st);
+                            let _ = SetFocus(hwnd);
+                            true
+                        } else if st.selected_annotation.is_some() {
+                            st.selected_annotation = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if handled {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                    return 0;
+                }
+            }
+            // Delete / Backspace：删除选中标注
+            if vk == 0x2E || vk == 0x08 {
+                let deleted = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if st.text_edit_hwnd.is_null() {
+                            if let Some(idx) = st.selected_annotation.take() {
+                                if idx < st.annotations.len() {
+                                    st.undo_history.push(st.annotations.clone());
+                                    st.redo_history.clear();
+                                    st.annotations.remove(idx);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if deleted {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                    return 0;
+                }
+            }
+            // 方向键微调选中标注（1px / Shift 10px）
+            if matches!(vk, 0x25..=0x28) {
+                let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+                let step = if shift { 10 } else { 1 };
+                let (dx, dy) = match vk {
+                    0x25 => (-step, 0),
+                    0x26 => (0, -step),
+                    0x27 => (step, 0),
+                    0x28 => (0, step),
+                    _ => (0, 0),
+                };
+                let nudged = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if st.text_edit_hwnd.is_null() {
+                            if let Some(idx) = st.selected_annotation {
+                                if idx < st.annotations.len() {
+                                    st.undo_history.push(st.annotations.clone());
+                                    st.redo_history.clear();
+                                    translate_annotation(&mut st.annotations[idx], dx, dy);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if nudged {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                    return 0;
+                }
             }
             let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
             let action = match vk {
@@ -609,6 +878,13 @@ unsafe extern "system" fn snip_wnd_proc(
                         if matches!(st.drag_mode, DragMode::Drawing) {
                             update_draft_annotation(st, st.hover_x, st.hover_y, false);
                             true
+                        } else if let DragMode::ResizingAnnotationHandle { idx, handle, anchor } = st.drag_mode {
+                            if let Some(ann) = st.annotations.get_mut(idx) {
+                                update_annotation_handle_with_anchor(ann, handle, anchor, st.hover_x, st.hover_y, false);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
@@ -630,9 +906,26 @@ unsafe extern "system" fn snip_wnd_proc(
                     let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
                     let mut guard = cell.lock().unwrap();
                     if let Some((_, st)) = guard.as_mut() {
-                        if st.active_tool == WinTool::Text || !st.text_edit_hwnd.is_null() {
+                        let is_selected_text = st
+                            .selected_annotation
+                            .and_then(|idx| st.annotations.get(idx))
+                            .map(|a| matches!(a, AnnotationShape::Text { .. }))
+                            .unwrap_or(false);
+                        if st.active_tool == WinTool::Text || !st.text_edit_hwnd.is_null() || is_selected_text {
                             st.text_font_px = (st.text_font_px + step).clamp(12, 96);
-                            apply_text_edit_font_and_size(st);
+                            if !st.text_edit_hwnd.is_null() {
+                                apply_text_edit_font_and_size(st);
+                            } else if let Some(idx) = st.selected_annotation {
+                                if let Some(AnnotationShape::Text { font_px, .. }) = st.annotations.get(idx) {
+                                    if *font_px != st.text_font_px {
+                                        st.undo_history.push(st.annotations.clone());
+                                        st.redo_history.clear();
+                                        if let Some(AnnotationShape::Text { font_px: ref mut fp, .. }) = st.annotations.get_mut(idx) {
+                                            *fp = st.text_font_px;
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(sel) = st.selection {
                                 rebuild_toolbar_layout(st, sel);
                             }
@@ -715,6 +1008,51 @@ fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32, shift: 
                 st.selection = Some(resize_rect(sel, handle, x, y));
             }
         }
+        DragMode::MovingAnnotation { idx, lx, ly } => {
+            if let Some(ann) = st.annotations.get_mut(idx) {
+                if st.pending_text_click_idx.is_some() {
+                    if (x - st.drag_ann_start.0).abs().max((y - st.drag_ann_start.1).abs()) < 3 {
+                        return;
+                    }
+                    st.pending_text_click_idx = None;
+                }
+                let dx = x - lx;
+                let dy = y - ly;
+                if dx != 0 || dy != 0 {
+                    translate_annotation(ann, dx, dy);
+                    st.drag_ann_moved = true;
+                    st.drag_mode = DragMode::MovingAnnotation { idx, lx: x, ly: y };
+                }
+            }
+        }
+        DragMode::ResizingAnnotationHandle { idx, handle, anchor } => {
+            if let Some(ann) = st.annotations.get_mut(idx) {
+                update_annotation_handle_with_anchor(ann, handle, anchor, x, y, shift);
+                st.drag_ann_moved = true;
+            }
+        }
+        DragMode::MovingTextEdit { lx, ly } => {
+            if !st.text_edit_hwnd.is_null() {
+                let dx = x - lx;
+                let dy = y - ly;
+                if dx != 0 || dy != 0 {
+                    st.text_anchor_x = (st.text_anchor_x + dx).clamp(8, (st.w - st.text_box_w - 8).max(8));
+                    st.text_anchor_y = (st.text_anchor_y + dy).clamp(8, (st.h - st.text_box_h - 8).max(8));
+                    unsafe {
+                        let _ = SetWindowPos(
+                            st.text_edit_hwnd,
+                            0 as _,
+                            st.text_anchor_x,
+                            st.text_anchor_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    st.drag_mode = DragMode::MovingTextEdit { lx: x, ly: y };
+                }
+            }
+        }
         DragMode::Drawing => {
             st.draft_pts.push((x, y));
             update_draft_annotation(st, x, y, shift);
@@ -733,19 +1071,35 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
     st.hover_x = x;
     st.hover_y = y;
 
+    if text_edit_drag_ring_contains(st, x, y) {
+        st.drag_mode = DragMode::MovingTextEdit { lx: x, ly: y };
+        SetCapture(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        return None;
+    }
+
+    // 1. 先命中工具栏按钮（颜色 / 字号调节保留正在输入的文字框，其余操作先提交或取消）
+    for item in &st.toolbar_items {
+        if point_in_rect(&item.rect, x, y) {
+            let act = item.action;
+            if !st.text_edit_hwnd.is_null() {
+                match act {
+                    ToolbarAction::Color(_) | ToolbarAction::Width(_) | ToolbarAction::TextSizeBadge => {}
+                    ToolbarAction::Cancel => cancel_text_edit(st),
+                    _ => commit_text_edit(st),
+                }
+            }
+            return Some(act);
+        }
+    }
+
     if !st.text_edit_hwnd.is_null() {
         commit_text_edit(st);
     }
 
-    // 1. 先命中工具栏按钮
-    for item in &st.toolbar_items {
-        if point_in_rect(&item.rect, x, y) {
-            return Some(item.action);
-        }
-    }
-
     // 2. 没有选区时先记录悬停捕获的窗口候选，拖动 >= 4px 后切为自由框选
     let Some(sel) = st.selection else {
+        st.selected_annotation = None;
         st.toolbar_items.clear();
         st.toolbar_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         st.pending_window_candidate = hit_detected_window(&st.detected_windows, st.w, st.h, x, y);
@@ -755,8 +1109,29 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
         return None;
     };
 
-    // 3. 检查 8 手柄
+    // 3. 非橡皮擦模式下优先检查当前选中标注的控制手柄（角点 / 箭头端点缩放）
+    if st.active_tool != WinTool::Eraser {
+        if let Some(sel_idx) = st.selected_annotation {
+            if let Some(ann) = st.annotations.get(sel_idx) {
+                if let Some(h_idx) = hit_test_annotation_handle(ann, x, y, 9) {
+                    if let Some(anchor) = annotation_handle_anchor(ann, h_idx) {
+                        st.drag_ann_snapshot = Some(st.annotations.clone());
+                        st.drag_ann_moved = false;
+                        st.drag_ann_start = (x, y);
+                        st.pending_text_click_idx = None;
+                        st.drag_mode = DragMode::ResizingAnnotationHandle { idx: sel_idx, handle: h_idx, anchor };
+                        SetCapture(hwnd);
+                        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 检查选区 8 手柄
     if let Some(h_idx) = hit_test_handle(sel, x, y) {
+        st.selected_annotation = None;
         st.toolbar_items.clear();
         st.pending_window_candidate = None;
         st.drag_mode = DragMode::Resizing { handle: h_idx };
@@ -764,8 +1139,9 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
         return None;
     }
 
-    // 4. 选区外重新探测窗口或自由框选
+    // 5. 选区外重新探测窗口或自由框选
     if !point_in_rect(&sel, x, y) && st.annotations.is_empty() && st.active_tool == WinTool::Select {
+        st.selected_annotation = None;
         st.toolbar_items.clear();
         st.secondary_rect = None;
         st.selection = None;
@@ -777,8 +1153,42 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
     }
 
     if !point_in_rect(&sel, x, y) {
+        if st.selected_annotation.take().is_some() {
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
         return None;
     }
+
+    if st.active_tool == WinTool::Eraser {
+        st.selected_annotation = None;
+        st.drag_mode = DragMode::Erasing;
+        st.erased_in_stroke = false;
+        erase_annotation_at(st, x, y);
+        SetCapture(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        return None;
+    }
+
+    // 6. 非橡皮擦模式下命中已有标注 -> 选中并可直接拖动（文字工具下单击文字未拖动则松手时进入编辑）
+    if let Some(hit_idx) = st.annotations.iter().rposition(|a| hit_test_annotation(a, x, y, 10)) {
+        st.selected_annotation = Some(hit_idx);
+        st.drag_ann_snapshot = Some(st.annotations.clone());
+        st.drag_ann_moved = false;
+        st.drag_ann_start = (x, y);
+        st.pending_text_click_idx = if st.active_tool == WinTool::Text
+            && matches!(st.annotations[hit_idx], AnnotationShape::Text { .. })
+        {
+            Some(hit_idx)
+        } else {
+            None
+        };
+        st.drag_mode = DragMode::MovingAnnotation { idx: hit_idx, lx: x, ly: y };
+        SetCapture(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        return None;
+    }
+
+    st.selected_annotation = None;
 
     if st.active_tool == WinTool::Select {
         st.toolbar_items.clear();
@@ -788,17 +1198,9 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
         return None;
     }
 
-    if st.active_tool == WinTool::Eraser {
-        st.drag_mode = DragMode::Erasing;
-        st.erased_in_stroke = false;
-        erase_annotation_at(st, x, y);
-        SetCapture(hwnd);
-        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
-        return None;
-    }
-
     if st.active_tool == WinTool::Text {
         begin_text_edit(hwnd, st, x, y);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         return None;
     }
 
@@ -813,7 +1215,7 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
     None
 }
 
-fn on_snip_lbutton_up(st: &mut SnipOverlayState) {
+unsafe fn on_snip_lbutton_up(hwnd: HWND, st: &mut SnipOverlayState) {
     match st.drag_mode {
         DragMode::Creating { .. } => {
             if let Some(cand) = st.pending_window_candidate.take() {
@@ -843,11 +1245,44 @@ fn on_snip_lbutton_up(st: &mut SnipOverlayState) {
                 }
             }
         }
+        DragMode::MovingAnnotation { .. } => {
+            let click_edit_idx = st.pending_text_click_idx.take();
+            if st.drag_ann_moved {
+                if let Some(snap) = st.drag_ann_snapshot.take() {
+                    st.undo_history.push(snap);
+                    st.redo_history.clear();
+                }
+            } else if let Some(t_idx) = click_edit_idx {
+                st.drag_ann_snapshot = None;
+                st.drag_ann_moved = false;
+                st.drag_mode = DragMode::None;
+                begin_text_edit_existing(hwnd, st, t_idx);
+                return;
+            }
+            st.drag_ann_snapshot = None;
+            st.drag_ann_moved = false;
+        }
+        DragMode::ResizingAnnotationHandle { .. } => {
+            if st.drag_ann_moved {
+                if let Some(snap) = st.drag_ann_snapshot.take() {
+                    st.undo_history.push(snap);
+                    st.redo_history.clear();
+                }
+            }
+            st.drag_ann_snapshot = None;
+            st.drag_ann_moved = false;
+        }
+        DragMode::MovingTextEdit { .. } => {
+            if !st.text_edit_hwnd.is_null() {
+                let _ = SetFocus(st.text_edit_hwnd);
+            }
+        }
         DragMode::Drawing => {
             if let Some(item) = st.draft.take() {
                 st.undo_history.push(st.annotations.clone());
                 st.redo_history.clear();
                 st.annotations.push(item);
+                st.selected_annotation = Some(st.annotations.len() - 1);
             }
         }
         DragMode::Erasing => {
@@ -886,6 +1321,27 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
                 st.color_idx = idx;
+                let new_color = COLOR_PRESETS[idx].0;
+                if let Some(sel_idx) = st.selected_annotation {
+                    if sel_idx < st.annotations.len() && !matches!(st.annotations[sel_idx], AnnotationShape::Mosaic { .. }) {
+                        st.undo_history.push(st.annotations.clone());
+                        st.redo_history.clear();
+                        match &mut st.annotations[sel_idx] {
+                            AnnotationShape::Rect { color, .. }
+                            | AnnotationShape::Ellipse { color, .. }
+                            | AnnotationShape::Arrow { color, .. }
+                            | AnnotationShape::Pen { color, .. }
+                            | AnnotationShape::Highlighter { color, .. }
+                            | AnnotationShape::Text { color, .. } => {
+                                *color = new_color;
+                            }
+                            AnnotationShape::Mosaic { .. } => {}
+                        }
+                    }
+                }
+                if !st.text_edit_hwnd.is_null() {
+                    let _ = SetFocus(st.text_edit_hwnd);
+                }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -893,13 +1349,46 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
                 st.width_idx = idx;
-                if st.active_tool == WinTool::Text || !st.text_edit_hwnd.is_null() {
+                let is_selected_text = st
+                    .selected_annotation
+                    .and_then(|s_idx| st.annotations.get(s_idx))
+                    .map(|a| matches!(a, AnnotationShape::Text { .. }))
+                    .unwrap_or(false);
+                if st.active_tool == WinTool::Text || !st.text_edit_hwnd.is_null() || is_selected_text {
                     const TEXT_PRESETS: [i32; 3] = [16, 22, 32];
                     st.text_font_px = TEXT_PRESETS[idx.min(2)];
-                    apply_text_edit_font_and_size(st);
+                    if !st.text_edit_hwnd.is_null() {
+                        apply_text_edit_font_and_size(st);
+                    } else if let Some(s_idx) = st.selected_annotation {
+                        if matches!(st.annotations.get(s_idx), Some(AnnotationShape::Text { .. })) {
+                            st.undo_history.push(st.annotations.clone());
+                            st.redo_history.clear();
+                            if let Some(AnnotationShape::Text { font_px, .. }) = st.annotations.get_mut(s_idx) {
+                                *font_px = st.text_font_px;
+                            }
+                        }
+                    }
                     if let Some(sel) = st.selection {
                         rebuild_toolbar_layout(st, sel);
                     }
+                } else if let Some(s_idx) = st.selected_annotation {
+                    if s_idx < st.annotations.len() {
+                        let new_w = WIDTH_PRESETS[idx.min(WIDTH_PRESETS.len() - 1)].0;
+                        st.undo_history.push(st.annotations.clone());
+                        st.redo_history.clear();
+                        match &mut st.annotations[s_idx] {
+                            AnnotationShape::Rect { width, .. }
+                            | AnnotationShape::Ellipse { width, .. }
+                            | AnnotationShape::Arrow { width, .. }
+                            | AnnotationShape::Pen { width, .. } => *width = new_w,
+                            AnnotationShape::Highlighter { width, .. } => *width = (new_w * 3).max(10),
+                            AnnotationShape::Mosaic { radius, .. } => *radius = new_w * 4 + 4,
+                            AnnotationShape::Text { .. } => {}
+                        }
+                    }
+                }
+                if !st.text_edit_hwnd.is_null() {
+                    let _ = SetFocus(st.text_edit_hwnd);
                 }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -911,6 +1400,11 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
                 if let Some(prev) = st.undo_history.pop() {
                     st.redo_history.push(st.annotations.clone());
                     st.annotations = prev;
+                    if let Some(idx) = st.selected_annotation {
+                        if idx >= st.annotations.len() {
+                            st.selected_annotation = None;
+                        }
+                    }
                 }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -921,6 +1415,11 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
                 if let Some(next) = st.redo_history.pop() {
                     st.undo_history.push(st.annotations.clone());
                     st.annotations = next;
+                    if let Some(idx) = st.selected_annotation {
+                        if idx >= st.annotations.len() {
+                            st.selected_annotation = None;
+                        }
+                    }
                 }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1042,16 +1541,26 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
                 }
             }
 
-            // 3. 绘制所有选区内标注（并裁在选区内）
+            // 3. 绘制所有选区内标注（正在原地编辑的文字隐藏旧图；并裁在选区内）
             let clip_rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(
                 sel.left, sel.top, sel.right, sel.bottom,
             );
             windows_sys::Win32::Graphics::Gdi::SelectClipRgn(mem_dc, clip_rgn);
-            for ann in &st.annotations {
+            for (idx, ann) in st.annotations.iter().enumerate() {
+                if st.editing_text_index == Some(idx) {
+                    continue;
+                }
                 draw_annotation_gdi(mem_dc, ann, &st.orig_bgra, st.w, st.h, 0, 0);
             }
             if let Some(draft) = &st.draft {
                 draw_annotation_gdi(mem_dc, draft, &st.orig_bgra, st.w, st.h, 0, 0);
+            }
+            if let Some(sel_idx) = st.selected_annotation {
+                if st.editing_text_index != Some(sel_idx) {
+                    if let Some(ann) = st.annotations.get(sel_idx) {
+                        draw_annotation_selection_overlay(mem_dc, ann);
+                    }
+                }
             }
             windows_sys::Win32::Graphics::Gdi::SelectClipRgn(mem_dc, std::ptr::null_mut());
             let _ = DeleteObject(clip_rgn as _);
@@ -1080,6 +1589,24 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
 
             // 5. 尺寸角标
             draw_badge(mem_dc, sel, st.w, st.h);
+
+            // 5.5 文字输入态外围蓝虚线拖动手柄环
+            if !st.text_edit_hwnd.is_null() && st.text_box_w > 0 && st.text_box_h > 0 {
+                let dash_pen = CreatePen(PS_DOT as i32, 1, 0x00F7_8020);
+                let op3 = SelectObject(mem_dc, dash_pen as _);
+                let ob3 = SelectObject(mem_dc, null_brush);
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                Rectangle(
+                    mem_dc,
+                    st.text_anchor_x - 6,
+                    st.text_anchor_y - 6,
+                    st.text_anchor_x + st.text_box_w + 6,
+                    st.text_anchor_y + st.text_box_h + 6,
+                );
+                SelectObject(mem_dc, ob3);
+                SelectObject(mem_dc, op3);
+                let _ = DeleteObject(dash_pen as _);
+            }
 
             // 6. 工具条（未拖拽调整时展示；先 GdiFlush 确保 dst_slice 同步，再混合抗锯齿工具栏）
             if st.drag_mode == DragMode::None && !st.toolbar_items.is_empty() {
@@ -1616,6 +2143,48 @@ unsafe fn draw_toolbar(hdc: HDC, dst_slice: &mut [u8], st: &SnipOverlayState) {
     }
 }
 
+unsafe extern "system" fn text_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            if vk == 0x0D {
+                let parent = GetParent(hwnd);
+                if !parent.is_null() {
+                    let _ = PostMessageW(parent, WM_APP_TEXT_COMMIT, 0, 0);
+                }
+                return 0;
+            }
+            if vk == 0x1B {
+                let parent = GetParent(hwnd);
+                if !parent.is_null() {
+                    let _ = PostMessageW(parent, WM_APP_TEXT_CANCEL, 0, 0);
+                }
+                return 0;
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let parent = GetParent(hwnd);
+            if !parent.is_null() {
+                let _ = PostMessageW(parent, WM_MOUSEWHEEL, wparam, lparam);
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    let orig = ORIG_EDIT_WNDPROC.load(Ordering::SeqCst);
+    if orig != 0 {
+        let f: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(f, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
 unsafe fn apply_text_edit_font_and_size(st: &mut SnipOverlayState) {
     let edit = st.text_edit_hwnd;
     if edit.is_null() {
@@ -1628,8 +2197,21 @@ unsafe fn apply_text_edit_font_and_size(st: &mut SnipOverlayState) {
     }
     st.text_edit_font = font as HGDIOBJ;
 
+    let len = GetWindowTextLengthW(edit);
+    let cur_txt = if len > 0 {
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    } else {
+        String::new()
+    };
+    let (tw, _) = measure_text_approx(&cur_txt, st.text_font_px);
     let box_h = (st.text_font_px + 14).max(28);
-    let box_w = (st.text_font_px * 10).clamp(200, (st.w - st.text_anchor_x - 8).max(160));
+    let box_w = (tw + 36)
+        .max(st.text_font_px * 10)
+        .clamp(200, (st.w - st.text_anchor_x - 8).max(160));
+    st.text_box_w = box_w;
+    st.text_box_h = box_h;
     let _ = SetWindowPos(
         edit,
         0 as _,
@@ -1642,17 +2224,48 @@ unsafe fn apply_text_edit_font_and_size(st: &mut SnipOverlayState) {
 }
 
 unsafe fn begin_text_edit(parent: HWND, st: &mut SnipOverlayState, x: i32, y: i32) {
+    st.editing_text_index = None;
+    let box_h = (st.text_font_px + 14).max(28);
+    let anchor_y = (y - box_h / 2).clamp(4, (st.h - box_h - 4).max(4));
+    let anchor_x = x.clamp(4, (st.w - 160).max(4));
+    create_and_show_text_edit(parent, st, anchor_x, anchor_y, "");
+}
+
+unsafe fn begin_text_edit_existing(parent: HWND, st: &mut SnipOverlayState, idx: usize) {
+    let Some(AnnotationShape::Text { x, y, text, color, font_px }) = st.annotations.get(idx).cloned() else {
+        return;
+    };
+    if !st.text_edit_hwnd.is_null() {
+        commit_text_edit(st);
+    }
+    st.editing_text_index = Some(idx);
+    st.selected_annotation = Some(idx);
+    st.text_font_px = font_px.clamp(12, 96);
+    if let Some(c_idx) = COLOR_PRESETS.iter().position(|&(c, _)| c == color) {
+        st.color_idx = c_idx;
+    }
+    create_and_show_text_edit(parent, st, x, y, &text);
+}
+
+unsafe fn create_and_show_text_edit(
+    parent: HWND,
+    st: &mut SnipOverlayState,
+    anchor_x: i32,
+    anchor_y: i32,
+    initial_text: &str,
+) {
     let hmod = GetModuleHandleW(std::ptr::null());
     let cls = to_w("EDIT");
     let box_h = (st.text_font_px + 14).max(28);
-    let box_w = (st.text_font_px * 10).clamp(200, (st.w - x - 8).max(160));
+    let (tw, _) = measure_text_approx(initial_text, st.text_font_px);
+    let box_w = (tw + 36).max(st.text_font_px * 10).clamp(200, (st.w - anchor_x - 8).max(160));
     let edit = CreateWindowExW(
         0,
         cls.as_ptr(),
         std::ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_BORDER,
-        x,
-        y - box_h / 2,
+        anchor_x,
+        anchor_y,
         box_w,
         box_h,
         parent,
@@ -1661,11 +2274,41 @@ unsafe fn begin_text_edit(parent: HWND, st: &mut SnipOverlayState, x: i32, y: i3
         std::ptr::null(),
     );
     if !edit.is_null() {
+        let prev = SetWindowLongPtrW(
+            edit,
+            -4, /* GWLP_WNDPROC */
+            text_edit_subclass_proc as *const () as isize,
+        );
+        let _ = ORIG_EDIT_WNDPROC.compare_exchange(0, prev, Ordering::SeqCst, Ordering::SeqCst);
         st.text_edit_hwnd = edit;
-        st.text_anchor_x = x;
-        st.text_anchor_y = y - box_h / 2;
+        st.text_anchor_x = anchor_x;
+        st.text_anchor_y = anchor_y;
+        st.text_box_w = box_w;
+        st.text_box_h = box_h;
+        if !initial_text.is_empty() {
+            let w_txt = to_w(initial_text);
+            let _ = SetWindowTextW(edit, w_txt.as_ptr());
+        }
         apply_text_edit_font_and_size(st);
+        if !initial_text.is_empty() {
+            SendMessageW(edit, 0x00B1 /* EM_SETSEL */, 0, -1isize);
+        }
         let _ = SetFocus(edit);
+    }
+}
+
+unsafe fn cancel_text_edit(st: &mut SnipOverlayState) {
+    let edit = st.text_edit_hwnd;
+    if !edit.is_null() {
+        let _ = DestroyWindow(edit);
+        st.text_edit_hwnd = std::ptr::null_mut();
+    }
+    st.editing_text_index = None;
+    st.text_box_w = 0;
+    st.text_box_h = 0;
+    if !st.text_edit_font.is_null() {
+        let _ = DeleteObject(st.text_edit_font);
+        st.text_edit_font = std::ptr::null_mut();
     }
 }
 
@@ -1675,26 +2318,59 @@ unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
         return;
     }
     let len = GetWindowTextLengthW(edit);
-    if len > 0 {
+    let txt = if len > 0 {
         let mut buf = vec![0u16; len as usize + 1];
         let copied = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-        let txt = String::from_utf16_lossy(&buf[..copied.max(0) as usize]).trim().to_string();
-        if !txt.is_empty() {
-            let color = COLOR_PRESETS[st.color_idx].0;
-            let font_px = st.text_font_px;
-            st.undo_history.push(st.annotations.clone());
-            st.redo_history.clear();
-            st.annotations.push(WinAnnotation::Text {
-                x: st.text_anchor_x,
-                y: st.text_anchor_y,
-                text: txt,
-                color,
-                font_px,
-            });
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize]).trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let edit_idx = st.editing_text_index.take();
+    if let Some(idx) = edit_idx {
+        if idx < st.annotations.len() {
+            if txt.is_empty() {
+                st.undo_history.push(st.annotations.clone());
+                st.redo_history.clear();
+                st.annotations.remove(idx);
+                st.selected_annotation = None;
+            } else {
+                let color = COLOR_PRESETS[st.color_idx].0;
+                let font_px = st.text_font_px;
+                let updated = AnnotationShape::Text {
+                    x: st.text_anchor_x,
+                    y: st.text_anchor_y,
+                    text: txt,
+                    color,
+                    font_px,
+                };
+                if st.annotations[idx] != updated {
+                    st.undo_history.push(st.annotations.clone());
+                    st.redo_history.clear();
+                    st.annotations[idx] = updated;
+                }
+                st.selected_annotation = Some(idx);
+            }
         }
+    } else if !txt.is_empty() {
+        let color = COLOR_PRESETS[st.color_idx].0;
+        let font_px = st.text_font_px;
+        st.undo_history.push(st.annotations.clone());
+        st.redo_history.clear();
+        st.annotations.push(AnnotationShape::Text {
+            x: st.text_anchor_x,
+            y: st.text_anchor_y,
+            text: txt,
+            color,
+            font_px,
+        });
+        st.selected_annotation = Some(st.annotations.len() - 1);
     }
+
     let _ = DestroyWindow(edit);
     st.text_edit_hwnd = std::ptr::null_mut();
+    st.text_box_w = 0;
+    st.text_box_h = 0;
     if !st.text_edit_font.is_null() {
         let _ = DeleteObject(st.text_edit_font);
         st.text_edit_font = std::ptr::null_mut();
@@ -1703,54 +2379,25 @@ unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
 
 // MARK: - GDI 矢量与马赛克绘制与导出 PNG
 
-fn snap_line_end(x1: i32, y1: i32, x2: i32, y2: i32) -> (i32, i32) {
-    let dx = (x2 - x1) as f64;
-    let dy = (y2 - y1) as f64;
-    let dist = dx.hypot(dy);
-    if dist < 1.0 {
-        return (x2, y2);
-    }
-    let sector = ((dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
-    match sector {
-        0 | 4 => (x2, y1),
-        2 | 6 => (x1, y2),
-        _ => {
-            let sx = if sector == 1 || sector == 7 { 1.0 } else { -1.0 };
-            let sy = if sector == 1 || sector == 3 { 1.0 } else { -1.0 };
-            let proj = ((dx * sx + dy * sy) * 0.5).max(0.0).round() as i32;
-            (x1 + (sx as i32) * proj, y1 + (sy as i32) * proj)
-        }
-    }
-}
-
-fn constrain_square_end(x1: i32, y1: i32, x2: i32, y2: i32) -> (i32, i32) {
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let side = dx.abs().max(dy.abs());
-    let sx = if dx >= 0 { 1 } else { -1 };
-    let sy = if dy >= 0 { 1 } else { -1 };
-    (x1 + sx * side, y1 + sy * side)
-}
-
 fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32, shift: bool) {
     let color = COLOR_PRESETS[st.color_idx].0;
     let width = WIDTH_PRESETS[st.width_idx].0;
     st.draft = match st.active_tool {
         WinTool::Rect => {
             let (ex, ey) = if shift { constrain_square_end(st.draft_x0, st.draft_y0, x, y) } else { (x, y) };
-            Some(WinAnnotation::Rect {
+            Some(AnnotationShape::Rect {
                 x1: st.draft_x0, y1: st.draft_y0, x2: ex, y2: ey, color, width,
             })
         }
         WinTool::Ellipse => {
             let (ex, ey) = if shift { constrain_square_end(st.draft_x0, st.draft_y0, x, y) } else { (x, y) };
-            Some(WinAnnotation::Ellipse {
+            Some(AnnotationShape::Ellipse {
                 x1: st.draft_x0, y1: st.draft_y0, x2: ex, y2: ey, color, width,
             })
         }
         WinTool::Arrow => {
             let (ex, ey) = if shift { snap_line_end(st.draft_x0, st.draft_y0, x, y) } else { (x, y) };
-            Some(WinAnnotation::Arrow {
+            Some(AnnotationShape::Arrow {
                 x1: st.draft_x0,
                 y1: st.draft_y0,
                 x2: ex,
@@ -1766,7 +2413,7 @@ fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32, shift: boo
             } else {
                 st.draft_pts.clone()
             };
-            Some(WinAnnotation::Pen { pts, color, width })
+            Some(AnnotationShape::Pen { pts, color, width })
         }
         WinTool::Highlighter => {
             let pts = if shift {
@@ -1774,13 +2421,13 @@ fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32, shift: boo
             } else {
                 st.draft_pts.clone()
             };
-            Some(WinAnnotation::Highlighter {
+            Some(AnnotationShape::Highlighter {
                 pts,
                 color,
                 width: (width * 3).max(10),
             })
         }
-        WinTool::Mosaic => Some(WinAnnotation::Mosaic {
+        WinTool::Mosaic => Some(AnnotationShape::Mosaic {
             pts: st.draft_pts.clone(), radius: width * 4 + 4,
         }),
         WinTool::Select | WinTool::Text | WinTool::Eraser => None,
@@ -1788,39 +2435,10 @@ fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32, shift: boo
 }
 
 fn erase_annotation_at(st: &mut SnipOverlayState, x: i32, y: i32) {
-    let mut hit_idx = None;
-    for (idx, ann) in st.annotations.iter().enumerate().rev() {
-        let hit = match ann {
-            WinAnnotation::Rect { x1, y1, x2, y2, width, .. }
-            | WinAnnotation::Ellipse { x1, y1, x2, y2, width, .. } => {
-                let r = norm_rect(*x1, *y1, *x2, *y2);
-                let tol = width + 10;
-                x >= r.left - tol && x <= r.right + tol && y >= r.top - tol && y <= r.bottom + tol
-            }
-            WinAnnotation::Arrow { x1, y1, x2, y2, width, .. } => {
-                let r = norm_rect(*x1, *y1, *x2, *y2);
-                let tol = width + 12;
-                x >= r.left - tol && x <= r.right + tol && y >= r.top - tol && y <= r.bottom + tol
-            }
-            WinAnnotation::Pen { pts, width, .. }
-            | WinAnnotation::Highlighter { pts, width, .. } => {
-                let tol = (width + 12) as f64;
-                pts.iter().any(|&(px, py)| ((px - x) as f64).hypot((py - y) as f64) <= tol)
-            }
-            WinAnnotation::Mosaic { pts, radius } => {
-                let tol = (radius + 10) as f64;
-                pts.iter().any(|&(px, py)| ((px - x) as f64).hypot((py - y) as f64) <= tol)
-            }
-            WinAnnotation::Text { x: tx, y: ty, text, font_px, .. } => {
-                let approx_w = (text.chars().count() as i32 * font_px).max(32);
-                x >= *tx - 8 && x <= *tx + approx_w + 8 && y >= *ty - 8 && y <= *ty + font_px + 12
-            }
-        };
-        if hit {
-            hit_idx = Some(idx);
-            break;
-        }
-    }
+    let hit_idx = st
+        .annotations
+        .iter()
+        .rposition(|ann| hit_test_annotation(ann, x, y, 10));
     if let Some(idx) = hit_idx {
         if !st.erased_in_stroke {
             st.undo_history.push(st.annotations.clone());
@@ -1828,12 +2446,48 @@ fn erase_annotation_at(st: &mut SnipOverlayState, x: i32, y: i32) {
             st.erased_in_stroke = true;
         }
         st.annotations.remove(idx);
+        if let Some(sel_idx) = st.selected_annotation {
+            if sel_idx == idx {
+                st.selected_annotation = None;
+            } else if sel_idx > idx {
+                st.selected_annotation = Some(sel_idx - 1);
+            }
+        }
+    }
+}
+
+unsafe fn draw_annotation_selection_overlay(hdc: HDC, ann: &AnnotationShape) {
+    let (l, t, r, b) = annotation_bounds(ann);
+    let snip_blue = 0x00F7_8020; // COLORREF 0x00BBGGRR = #2080F7
+    let dash_pen = CreatePen(PS_DOT as i32, 1, snip_blue);
+    let op = SelectObject(hdc, dash_pen as _);
+    let nb = windows_sys::Win32::Graphics::Gdi::GetStockObject(5); // NULL_BRUSH
+    let ob = SelectObject(hdc, nb);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    Rectangle(hdc, l - 4, t - 4, r + 4, b + 4);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    let _ = DeleteObject(dash_pen as _);
+
+    let handles = annotation_handles(ann);
+    if !handles.is_empty() {
+        let h_pen = CreatePen(PS_SOLID as i32, 2, snip_blue);
+        let h_brush = CreateSolidBrush(0x00FF_FF_FF);
+        let op2 = SelectObject(hdc, h_pen as _);
+        let ob2 = SelectObject(hdc, h_brush as _);
+        for (hx, hy) in handles {
+            Ellipse(hdc, hx - 4, hy - 4, hx + 4, hy + 4);
+        }
+        SelectObject(hdc, ob2);
+        SelectObject(hdc, op2);
+        let _ = DeleteObject(h_brush as _);
+        let _ = DeleteObject(h_pen as _);
     }
 }
 
 unsafe fn draw_annotation_gdi(
     hdc: HDC,
-    ann: &WinAnnotation,
+    ann: &AnnotationShape,
     orig_bgra: &[u8],
     img_w: i32,
     img_h: i32,
@@ -1841,7 +2495,7 @@ unsafe fn draw_annotation_gdi(
     oy: i32,
 ) {
     match ann {
-        WinAnnotation::Rect { x1, y1, x2, y2, color, width } => {
+        AnnotationShape::Rect { x1, y1, x2, y2, color, width } => {
             let r = norm_rect(x1 - ox, y1 - oy, x2 - ox, y2 - oy);
             let pen = CreatePen(PS_SOLID as i32, *width, *color);
             let op = SelectObject(hdc, pen as _);
@@ -1852,7 +2506,7 @@ unsafe fn draw_annotation_gdi(
             SelectObject(hdc, op);
             let _ = DeleteObject(pen as _);
         }
-        WinAnnotation::Ellipse { x1, y1, x2, y2, color, width } => {
+        AnnotationShape::Ellipse { x1, y1, x2, y2, color, width } => {
             let r = norm_rect(x1 - ox, y1 - oy, x2 - ox, y2 - oy);
             let pen = CreatePen(PS_SOLID as i32, *width, *color);
             let op = SelectObject(hdc, pen as _);
@@ -1863,7 +2517,7 @@ unsafe fn draw_annotation_gdi(
             SelectObject(hdc, op);
             let _ = DeleteObject(pen as _);
         }
-        WinAnnotation::Arrow { x1, y1, x2, y2, color, width, has_arrowhead } => {
+        AnnotationShape::Arrow { x1, y1, x2, y2, color, width, has_arrowhead } => {
             let sx = (*x1 - ox) as f64;
             let sy = (*y1 - oy) as f64;
             let ex = (*x2 - ox) as f64;
@@ -1908,8 +2562,8 @@ unsafe fn draw_annotation_gdi(
             let _ = DeleteObject(br as _);
             let _ = DeleteObject(pen as _);
         }
-        WinAnnotation::Pen { pts, color, width }
-        | WinAnnotation::Highlighter { pts, color, width } => {
+        AnnotationShape::Pen { pts, color, width }
+        | AnnotationShape::Highlighter { pts, color, width } => {
             if pts.len() < 2 {
                 return;
             }
@@ -1922,7 +2576,7 @@ unsafe fn draw_annotation_gdi(
             SelectObject(hdc, op);
             let _ = DeleteObject(pen as _);
         }
-        WinAnnotation::Mosaic { pts, radius } => {
+        AnnotationShape::Mosaic { pts, radius } => {
             let block = 12;
             for &(px, py) in pts {
                 let bx0 = ((px - radius) / block).max(0);
@@ -1950,7 +2604,7 @@ unsafe fn draw_annotation_gdi(
                 }
             }
         }
-        WinAnnotation::Text { x, y, text, color, font_px } => {
+        AnnotationShape::Text { x, y, text, color, font_px } => {
             if text.is_empty() {
                 return;
             }
@@ -2521,6 +3175,25 @@ fn handle_rects(sel: RECT) -> [RECT; 8] {
     out
 }
 
+fn text_edit_drag_ring_contains(st: &SnipOverlayState, x: i32, y: i32) -> bool {
+    if st.text_edit_hwnd.is_null() || st.text_box_w <= 0 || st.text_box_h <= 0 {
+        return false;
+    }
+    let inner = RECT {
+        left: st.text_anchor_x,
+        top: st.text_anchor_y,
+        right: st.text_anchor_x + st.text_box_w,
+        bottom: st.text_anchor_y + st.text_box_h,
+    };
+    let outer = RECT {
+        left: inner.left - 10,
+        top: inner.top - 10,
+        right: inner.right + 10,
+        bottom: inner.bottom + 10,
+    };
+    point_in_rect(&outer, x, y) && !point_in_rect(&inner, x, y)
+}
+
 fn hit_test_handle(sel: RECT, x: i32, y: i32) -> Option<usize> {
     for (idx, r) in handle_rects(sel).into_iter().enumerate() {
         let expanded = RECT {
@@ -2528,6 +3201,23 @@ fn hit_test_handle(sel: RECT, x: i32, y: i32) -> Option<usize> {
         };
         if point_in_rect(&expanded, x, y) {
             return Some(idx);
+        }
+    }
+    let tol = 5;
+    if x >= sel.left - tol && x <= sel.right + tol {
+        if (y - sel.top).abs() <= tol {
+            return Some(1);
+        }
+        if (y - sel.bottom).abs() <= tol {
+            return Some(5);
+        }
+    }
+    if y >= sel.top - tol && y <= sel.bottom + tol {
+        if (x - sel.right).abs() <= tol {
+            return Some(3);
+        }
+        if (x - sel.left).abs() <= tol {
+            return Some(7);
         }
     }
     None
