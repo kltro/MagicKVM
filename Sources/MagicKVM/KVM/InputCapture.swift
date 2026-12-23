@@ -69,7 +69,7 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage)
     func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, nearPoint: CGPoint, isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
-    func inputCaptureDidObserveLocalClipboardActivity()
+    func inputCaptureDidObserveLocalClipboardActivity(isCopyShortcut: Bool)
     func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double, urls: [URL])
     func inputCapture(_ capture: InputCapture, didHitEdgeWithPromisedFileDragOn edge: ScreenEdge, at point: CGPoint, normalizedOffset: Double)
     func inputCapture(_ capture: InputCapture, didMoveLocalDestinationDragRelayTo point: CGPoint)
@@ -657,6 +657,7 @@ public final class InputCapture: @unchecked Sendable {
                 _expectSlaveShieldWarp = false
                 _isDestinationDragRelayWaitingLocalRelease = false
                 if !prev && !warped {
+                    pruneStaleLocalHeldKeysLocked()
                     _remoteButtonMask = 0
                     _parkPoint = parkPt
                     _lastCursorLocation = parkPt
@@ -752,6 +753,7 @@ public final class InputCapture: @unchecked Sendable {
             _localDragHasFiles = false
             _localDragNeedsCaptureDrop = false
             _localDragInspectDone = false
+            pruneStaleLocalHeldKeysLocked()
             _isControllingRemote = true
             _remoteButtonMask = 0x01
             _parkPoint = parkPt
@@ -1041,7 +1043,7 @@ public final class InputCapture: @unchecked Sendable {
                 }
                 if triggered {
                     Task { @MainActor [weak self] in
-                        self?.delegate?.inputCaptureDidObserveLocalClipboardActivity()
+                        self?.delegate?.inputCaptureDidObserveLocalClipboardActivity(isCopyShortcut: true)
                     }
                 }
             }
@@ -1056,7 +1058,7 @@ public final class InputCapture: @unchecked Sendable {
                 }
                 if triggered {
                     Task { @MainActor [weak self] in
-                        self?.delegate?.inputCaptureDidObserveLocalClipboardActivity()
+                        self?.delegate?.inputCaptureDidObserveLocalClipboardActivity(isCopyShortcut: true)
                     }
                 }
             }
@@ -1266,7 +1268,7 @@ public final class InputCapture: @unchecked Sendable {
                 }
             }
             Task { @MainActor [weak self] in
-                self?.delegate?.inputCaptureDidObserveLocalClipboardActivity()
+                self?.delegate?.inputCaptureDidObserveLocalClipboardActivity(isCopyShortcut: false)
             }
             return Unmanaged.passUnretained(event)
 
@@ -1339,6 +1341,7 @@ public final class InputCapture: @unchecked Sendable {
                     guard !_isControllingRemote, !_isBeingControlledByRemote, _isConnected else {
                         return false
                     }
+                    pruneStaleLocalHeldKeysLocked()
                     _isControllingRemote = true
                     _remoteButtonMask = 0
                     _parkPoint = parkPt
@@ -1396,7 +1399,7 @@ public final class InputCapture: @unchecked Sendable {
 
         case .keyUp:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-            // 若该键在跨屏前已在本机按下，则必须把 keyUp 放行给本机以闭合生命周期，避免本机卡键
+            // 若该键在跨屏前已在本机按下（进入远控时已清理过期残留），则必须把 keyUp 放行给本机以闭合生命周期，避免本机卡键
             let wasHeldLocally = stateLock.withLock { _localHeldKeys.remove(keyCode) != nil }
             if wasHeldLocally {
                 return Unmanaged.passUnretained(event)
@@ -1587,6 +1590,7 @@ public final class InputCapture: @unchecked Sendable {
             guard !_isControllingRemote, !_isBeingControlledByRemote, _isConnected else {
                 return false
             }
+            pruneStaleLocalHeldKeysLocked()
             _isControllingRemote = true
             _remoteButtonMask = 0x01
             _parkPoint = parkPt
@@ -1611,6 +1615,14 @@ public final class InputCapture: @unchecked Sendable {
             }
         }
         return entered
+    }
+
+    /// 清理已被系统安全输入框或系统热键吞掉 keyUp 的过期本机按键，需在 stateLock 内调用
+    private func pruneStaleLocalHeldKeysLocked() {
+        guard !_localHeldKeys.isEmpty else { return }
+        _localHeldKeys = _localHeldKeys.filter {
+            CGEventSource.keyState(.hidSystemState, key: CGKeyCode($0))
+        }
     }
 
     /// 注入带魔数的合成 Esc 与左键松开事件，干净结束本机 CoreDrag 会话而不触发系统误投递

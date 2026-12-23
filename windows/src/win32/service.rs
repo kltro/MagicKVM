@@ -58,8 +58,9 @@ use windows_sys::Win32::System::Threading::{
     INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEINPUT,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -990,12 +991,13 @@ unsafe fn handle_agent_frame(
             if extended {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
+            let scan = MapVirtualKeyW(vk as u32, 0) as u16;
             let input = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: vk,
-                        wScan: 0,
+                        wScan: scan,
                         dwFlags: flags,
                         time: 0,
                         dwExtraInfo: INJECTED_EVENT_MAGIC,

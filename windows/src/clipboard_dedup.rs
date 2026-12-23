@@ -2,11 +2,10 @@ use std::io::Cursor;
 
 use sha2::{Digest, Sha256};
 
-/// 跨设备剪贴板 SHA-256 内容去重器，彻底消除 Windows 剪贴板历史（Win+V）或格式二次改写引发的回环重发
+/// 跨设备剪贴板 SHA-256 单槽内容去重器，消除 Win+V 回环的同时避免跨类型（如文本→图片→重复制旧文本）误杀
 #[derive(Debug, Default)]
 pub struct ClipboardDeduplicator {
-    last_received_digest: Option<[u8; 32]>,
-    last_sent_digest: Option<[u8; 32]>,
+    last_digest: Option<[u8; 32]>,
 }
 
 impl ClipboardDeduplicator {
@@ -43,56 +42,43 @@ impl ClipboardDeduplicator {
 
     pub fn should_accept_and_mark_text(&mut self, text: &str) -> bool {
         let d = Self::digest_for_text(text);
-        if self.last_received_digest == Some(d) || self.last_sent_digest == Some(d) {
+        if self.last_digest == Some(d) {
             return false;
         }
-        self.last_received_digest = Some(d);
-        self.last_sent_digest = Some(d);
+        self.last_digest = Some(d);
         true
     }
 
     pub fn should_accept_and_mark_png(&mut self, png_data: &[u8]) -> bool {
         let d = Self::digest_for_png_bytes(png_data);
-        if self.last_received_digest == Some(d) || self.last_sent_digest == Some(d) {
+        if self.last_digest == Some(d) {
             return false;
         }
-        self.last_received_digest = Some(d);
-        self.last_sent_digest = Some(d);
+        self.last_digest = Some(d);
         true
     }
 
-    /// 仅当本次文本摘要与最近已同步内容不同时返回 true 并记录摘要
+    /// 仅当本次文本摘要与当前已同步内容不同时返回 true 并记录摘要
     pub fn mark_sent_text(&mut self, text: &str) -> bool {
-        let d = Self::digest_for_text(text);
-        if self.last_sent_digest == Some(d) || self.last_received_digest == Some(d) {
-            return false;
-        }
-        self.last_sent_digest = Some(d);
-        true
+        self.should_accept_and_mark_text(text)
     }
 
-    /// 仅当本次图片摘要与最近已同步内容不同时返回 true 并记录摘要
+    /// 仅当本次图片摘要与当前已同步内容不同时返回 true 并记录摘要
     pub fn mark_sent_png(&mut self, png_data: &[u8]) -> bool {
-        let d = Self::digest_for_png_bytes(png_data);
-        if self.last_sent_digest == Some(d) || self.last_received_digest == Some(d) {
-            return false;
-        }
-        self.last_sent_digest = Some(d);
-        true
+        self.should_accept_and_mark_png(png_data)
     }
 
     /// 强制记录最新发送摘要（供用户手动点击“立即同步剪贴板”使用）
     pub fn force_mark_text(&mut self, text: &str) {
-        self.last_sent_digest = Some(Self::digest_for_text(text));
+        self.last_digest = Some(Self::digest_for_text(text));
     }
 
     pub fn force_mark_png(&mut self, png_data: &[u8]) {
-        self.last_sent_digest = Some(Self::digest_for_png_bytes(png_data));
+        self.last_digest = Some(Self::digest_for_png_bytes(png_data));
     }
 
     pub fn reset(&mut self) {
-        self.last_received_digest = None;
-        self.last_sent_digest = None;
+        self.last_digest = None;
     }
 }
 

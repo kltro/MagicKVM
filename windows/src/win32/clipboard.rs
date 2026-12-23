@@ -90,6 +90,9 @@ impl ClipboardBridge {
                     return None;
                 }
             }
+            Some(ClipboardPayload::Files(_)) => {
+                self.dedup.lock().unwrap().reset();
+            }
             _ => {}
         }
         payload
@@ -114,6 +117,7 @@ impl ClipboardBridge {
         match payload {
             Some(ClipboardPayload::Text(ref t)) => self.dedup.lock().unwrap().force_mark_text(t),
             Some(ClipboardPayload::ImagePNG(ref png)) => self.dedup.lock().unwrap().force_mark_png(png),
+            Some(ClipboardPayload::Files(_)) => self.dedup.lock().unwrap().reset(),
             _ => {}
         }
         payload
@@ -196,6 +200,7 @@ impl ClipboardBridge {
         if paths.is_empty() {
             return;
         }
+        self.dedup.lock().unwrap().reset();
         let header_size = std::mem::size_of::<DROPFILES>();
         let mut wide_paths: Vec<u16> = Vec::new();
         for p in paths {

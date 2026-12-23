@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorInfo, GetCursorPos, CURSORINFO, CURSOR_SHOWING,
@@ -284,8 +284,11 @@ impl InputInjector {
                 ..
             } => self.handle_scroll(*dx, *dy, *is_continuous),
             WireMessage::HidKey {
-                key_code, is_down, ..
-            } => self.handle_key(*key_code, *is_down),
+                key_code,
+                is_down,
+                flags,
+                ..
+            } => self.handle_key(*key_code, *is_down, *flags),
             WireMessage::HidFlagsChanged { key_code, flags } => {
                 self.handle_flags_changed(*key_code, *flags)
             }
@@ -501,8 +504,8 @@ impl InputInjector {
         }
     }
 
-    fn handle_key(&self, mac_kc: u16, is_down: bool) {
-        let mapped = {
+    fn handle_key(&self, mac_kc: u16, is_down: bool, mac_flags: u64) {
+        let (mapped, missing_mods) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_receiving {
                 return;
@@ -512,19 +515,67 @@ impl InputInjector {
             else {
                 return;
             };
+            let mut to_sync: Vec<(u16, bool)> = Vec::new();
             if is_down {
+                use crate::keymap::*;
+                let swap_cmd_ctrl =
+                    st.remote_platform == PeerPlatform::Macos && st.smart_modifier_mapping;
+                let want_ctrl = if swap_cmd_ctrl {
+                    (mac_flags & MAC_FLAG_COMMAND) != 0
+                } else {
+                    (mac_flags & MAC_FLAG_CONTROL) != 0
+                };
+                let want_win = if swap_cmd_ctrl {
+                    (mac_flags & MAC_FLAG_CONTROL) != 0
+                } else {
+                    (mac_flags & MAC_FLAG_COMMAND) != 0
+                };
+                let want_shift = (mac_flags & MAC_FLAG_SHIFT) != 0;
+                let want_alt = (mac_flags & MAC_FLAG_ALTERNATE) != 0;
+
+                if want_ctrl
+                    && !st.pressed_vks.contains(&(VK_LCONTROL, false))
+                    && !st.pressed_vks.contains(&(VK_RCONTROL, true))
+                {
+                    st.pressed_vks.insert((VK_LCONTROL, false));
+                    to_sync.push((VK_LCONTROL, false));
+                }
+                if want_win
+                    && !st.pressed_vks.contains(&(VK_LWIN, true))
+                    && !st.pressed_vks.contains(&(VK_RWIN, true))
+                {
+                    st.pressed_vks.insert((VK_LWIN, true));
+                    to_sync.push((VK_LWIN, true));
+                }
+                if want_shift
+                    && !st.pressed_vks.contains(&(VK_LSHIFT, false))
+                    && !st.pressed_vks.contains(&(VK_RSHIFT, true))
+                {
+                    st.pressed_vks.insert((VK_LSHIFT, false));
+                    to_sync.push((VK_LSHIFT, false));
+                }
+                if want_alt
+                    && !st.pressed_vks.contains(&(VK_LMENU, false))
+                    && !st.pressed_vks.contains(&(VK_RMENU, true))
+                {
+                    st.pressed_vks.insert((VK_LMENU, false));
+                    to_sync.push((VK_LMENU, false));
+                }
                 st.pressed_vks.insert((vk, ext));
             } else {
                 st.pressed_vks.remove(&(vk, ext));
             }
-            (vk, ext)
+            ((vk, ext), to_sync)
         };
+        for (mvk, mext) in missing_mods {
+            self.send_vk(mvk, mext, true);
+        }
         self.send_vk(mapped.0, mapped.1, is_down);
         crate::diagnostics::record_key_recv();
     }
 
     fn handle_flags_changed(&self, mac_kc: u16, mac_flags: u64) {
-        let mapped_and_down = {
+        let (vk, ext, is_down, partner_to_release) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_receiving {
                 return;
@@ -535,14 +586,35 @@ impl InputInjector {
                 return;
             };
             let is_down = is_mac_modifier_active(mac_kc, mac_flags);
+            let mut partner_to_release: Option<(u16, bool)> = None;
             if is_down {
                 st.pressed_vks.insert((vk, ext));
             } else {
                 st.pressed_vks.remove(&(vk, ext));
+                use crate::keymap::*;
+                let partner = match (vk, ext) {
+                    (VK_LCONTROL, false) => Some((VK_RCONTROL, true)),
+                    (VK_RCONTROL, true) => Some((VK_LCONTROL, false)),
+                    (VK_LWIN, true) => Some((VK_RWIN, true)),
+                    (VK_RWIN, true) => Some((VK_LWIN, true)),
+                    (VK_LSHIFT, false) => Some((VK_RSHIFT, true)),
+                    (VK_RSHIFT, true) => Some((VK_LSHIFT, false)),
+                    (VK_LMENU, false) => Some((VK_RMENU, true)),
+                    (VK_RMENU, true) => Some((VK_LMENU, false)),
+                    _ => None,
+                };
+                if let Some(pair) = partner {
+                    if st.pressed_vks.remove(&pair) {
+                        partner_to_release = Some(pair);
+                    }
+                }
             }
-            (vk, ext, is_down)
+            (vk, ext, is_down, partner_to_release)
         };
-        self.send_vk(mapped_and_down.0, mapped_and_down.1, mapped_and_down.2);
+        self.send_vk(vk, ext, is_down);
+        if let Some((pvk, pext)) = partner_to_release {
+            self.send_vk(pvk, pext, false);
+        }
     }
 
     fn release_inputs(&self, cx: f64, cy: f64, btns: &[u8], vks: &[(u16, bool)]) {
@@ -614,12 +686,13 @@ impl InputInjector {
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) as u16 };
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: INJECTED_EVENT_MAGIC,

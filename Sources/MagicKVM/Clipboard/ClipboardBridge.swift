@@ -42,6 +42,7 @@ public final class ClipboardBridge {
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL], !fileURLs.isEmpty {
+            deduplicator.markFiles(fileURLs)
             sendFiles(fileURLs)
             return true
         }
@@ -115,6 +116,7 @@ public final class ClipboardBridge {
     /// 将落盘后的文件 URL 列表写入本机剪贴板（切过去可直接 Cmd+V 粘贴）
     public func applyRemoteFileURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        deduplicator.markFiles(urls)
         pasteboard.clearContents()
         pasteboard.writeObjects(urls as [NSURL])
         lastHandledChangeCount = pasteboard.changeCount

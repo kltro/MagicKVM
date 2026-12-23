@@ -358,6 +358,7 @@ public final class AppCoordinator: ObservableObject {
     private var cachedRemoteDragURLs: [URL] = []
     private var activeRemoteDropEdge: ScreenEdge?
     private var lastLocalReturnPoint: CGPoint?
+    private var pendingCopySyncWorkItem: DispatchWorkItem?
 
     private let runtimeDiagState = RuntimeDiagState()
 
@@ -658,6 +659,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     deinit {
+        pendingCopySyncWorkItem?.cancel()
         if let observer = activeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -1220,7 +1222,7 @@ public final class AppCoordinator: ObservableObject {
         if !force && !isClipboardSyncEnabled {
             return false
         }
-        return clipboardBridge.syncChangesToPeerIfNeeded(
+        let pushed = clipboardBridge.syncChangesToPeerIfNeeded(
             force: force,
             sendText: { [weak self] text in
                 let byteLen = text.utf8.count
@@ -1245,6 +1247,27 @@ public final class AppCoordinator: ObservableObject {
                 }
             }
         )
+        if pushed {
+            pendingCopySyncWorkItem?.cancel()
+            pendingCopySyncWorkItem = nil
+        }
+        return pushed
+    }
+
+    private func scheduleClipboardSyncAfterCopyShortcut() {
+        pendingCopySyncWorkItem?.cancel()
+        pendingCopySyncWorkItem = nil
+        if pushClipboardIfChanged() {
+            return
+        }
+        guard !connectedPeers.isEmpty, isClipboardSyncEnabled else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingCopySyncWorkItem = nil
+            self.pushClipboardIfChanged()
+        }
+        pendingCopySyncWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     private func handleReceiveCompleted(purpose: TransferPurpose, urls: [URL]) {
@@ -1854,8 +1877,12 @@ extension AppCoordinator: InputCaptureDelegate {
         edgeDropPanel.hidePanelIfNotHovered()
     }
 
-    public func inputCaptureDidObserveLocalClipboardActivity() {
-        pushClipboardIfChanged()
+    public func inputCaptureDidObserveLocalClipboardActivity(isCopyShortcut: Bool) {
+        if isCopyShortcut {
+            scheduleClipboardSyncAfterCopyShortcut()
+        } else {
+            pushClipboardIfChanged()
+        }
     }
 
     public func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double, urls: [URL]) {
@@ -1985,8 +2012,12 @@ extension AppCoordinator: InputInjectorDelegate {
         pushClipboardIfChanged()
     }
 
-    public func inputInjectorDidObserveRemoteCopyActivity() {
-        pushClipboardIfChanged()
+    public func inputInjectorDidObserveRemoteCopyActivity(isCopyShortcut: Bool) {
+        if isCopyShortcut {
+            scheduleClipboardSyncAfterCopyShortcut()
+        } else {
+            pushClipboardIfChanged()
+        }
     }
 
     public func inputInjectorDidTriggerScreenshot() {

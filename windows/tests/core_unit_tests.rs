@@ -285,6 +285,14 @@ fn test_clipboard_deduplicator_text_and_reencoded_png() {
     assert!(dedup.mark_sent_text("Local Edited"));
     assert!(!dedup.should_accept_and_mark_text("Local Edited"));
 
+    // 1.5 跨类型覆盖与 reset：收到文本 A -> 发送图片 -> 再复制文本 A 必须放行；reset 后再次发送放行
+    let dummy_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    assert!(dedup.should_accept_and_mark_text("RepeatTextA"));
+    assert!(dedup.mark_sent_png(&dummy_png));
+    assert!(dedup.mark_sent_text("RepeatTextA"));
+    dedup.reset();
+    assert!(dedup.mark_sent_text("RepeatTextA"));
+
     // 2. 相同 RGBA 像素经过不同 zlib 压缩级别重新编码为不同 PNG 字节流，仍必须命中同一摘要
     let rgba: Vec<u8> = [
         255, 0, 0, 255, 0, 255, 0, 255,

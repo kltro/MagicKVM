@@ -13,7 +13,7 @@ public protocol InputInjectorDelegate: AnyObject {
         previousCursorPoint: CGPoint,
         parkedHidePoint: CGPoint
     )
-    func inputInjectorDidObserveRemoteCopyActivity()
+    func inputInjectorDidObserveRemoteCopyActivity(isCopyShortcut: Bool)
     func inputInjectorDidTriggerScreenshot()
     func inputInjector(_ injector: InputInjector, didUpdateRemoteDragPoint point: CGPoint, exitEdgesMask: UInt8)
     func inputInjectorDidEndRemoteDrag(_ injector: InputInjector)
@@ -147,7 +147,7 @@ public final class InputInjector: @unchecked Sendable {
 
     public init(displayGeometry: DisplayGeometry) {
         self.displayGeometry = displayGeometry
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = CGEventSource(stateID: .privateState)
         self.eventSource = source
         DisplayGeometry.configureZeroEventSuppression(extraSource: source)
     }
@@ -743,7 +743,7 @@ public final class InputInjector: @unchecked Sendable {
                 }
             }
             Task { @MainActor [weak self] in
-                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
+                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity(isCopyShortcut: false)
             }
         }
     }
@@ -804,6 +804,7 @@ public final class InputInjector: @unchecked Sendable {
         }
         if isDown {
             pressedKeys.insert(mapped.keyCode)
+            ensureModifiersSyncedOnQueue(for: CGEventFlags(rawValue: mapped.flags))
         } else {
             pressedKeys.remove(mapped.keyCode)
         }
@@ -822,7 +823,7 @@ public final class InputInjector: @unchecked Sendable {
         } else if pendingRemoteCopyKey && (mapped.keyCode == 8 || mapped.keyCode == 7) {
             pendingRemoteCopyKey = false
             Task { @MainActor [weak self] in
-                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
+                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity(isCopyShortcut: true)
             }
         }
     }
@@ -836,14 +837,15 @@ public final class InputInjector: @unchecked Sendable {
             smartMapping: smart
         )
         let cgFlags = CGEventFlags(rawValue: mapped.flags)
-        if let modDown = Self.isMomentaryModifierPressed(keyCode: mapped.keyCode, flags: cgFlags) {
+        let modDown = Self.isMomentaryModifierPressed(keyCode: mapped.keyCode, flags: cgFlags)
+        if let modDown {
             if modDown {
                 pressedModifiers.insert(mapped.keyCode)
             } else {
-                pressedModifiers.remove(mapped.keyCode)
+                removeModifierPairFromPressed(for: mapped.keyCode)
             }
         }
-        if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: mapped.keyCode, keyDown: true) {
+        if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: mapped.keyCode, keyDown: modDown ?? false) {
             ev.type = .flagsChanged
             ev.flags = cgFlags
             post(ev)
@@ -851,8 +853,46 @@ public final class InputInjector: @unchecked Sendable {
         if pendingRemoteCopyKey && !cgFlags.contains(.maskCommand) {
             pendingRemoteCopyKey = false
             Task { @MainActor [weak self] in
-                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
+                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity(isCopyShortcut: true)
             }
+        }
+    }
+
+    private func ensureModifiersSyncedOnQueue(for flags: CGEventFlags) {
+        let specs: [(CGEventFlags, UInt16, UInt16)] = [
+            (.maskCommand, 55, 54),
+            (.maskShift, 56, 60),
+            (.maskAlternate, 58, 61),
+            (.maskControl, 59, 62)
+        ]
+        for (mask, leftKC, rightKC) in specs where flags.contains(mask) {
+            if !pressedModifiers.contains(leftKC) && !pressedModifiers.contains(rightKC) {
+                pressedModifiers.insert(leftKC)
+                if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: leftKC, keyDown: true) {
+                    ev.type = .flagsChanged
+                    ev.flags = flags
+                    post(ev)
+                }
+            }
+        }
+    }
+
+    private func removeModifierPairFromPressed(for keyCode: UInt16) {
+        switch keyCode {
+        case 55, 54:
+            pressedModifiers.remove(55)
+            pressedModifiers.remove(54)
+        case 56, 60:
+            pressedModifiers.remove(56)
+            pressedModifiers.remove(60)
+        case 58, 61:
+            pressedModifiers.remove(58)
+            pressedModifiers.remove(61)
+        case 59, 62:
+            pressedModifiers.remove(59)
+            pressedModifiers.remove(62)
+        default:
+            pressedModifiers.remove(keyCode)
         }
     }
 

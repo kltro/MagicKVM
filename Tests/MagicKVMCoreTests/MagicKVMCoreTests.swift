@@ -449,7 +449,7 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(remapped.flags & cmdFlag, cmdFlag)
         XCTAssertEqual(remapped.flags & ctrlFlag, 0)
 
-        // 对端为 macOS 或关闭智能映射时保持原样
+        // 对端为 macOS 或关闭智能映射时保持原样（同时剥离非标准私有位）
         let unchanged = CrossPlatformKeyMap.remapForLocalMac(
             keyCode: CrossPlatformKeyMap.macLeftControl,
             flags: ctrlFlag,
@@ -458,6 +458,11 @@ final class MagicKVMCoreTests: XCTestCase {
         )
         XCTAssertEqual(unchanged.keyCode, CrossPlatformKeyMap.macLeftControl)
         XCTAssertEqual(unchanged.flags, ctrlFlag)
+
+        // 剥离 maskNonCoalesced 及主控端私有设备位，保留标准修饰键位
+        let dirtyFlags = cmdFlag | CGEventFlags.maskNonCoalesced.rawValue | 0x0000_0008
+        let sanitized = CrossPlatformKeyMap.sanitizeFlagsForMacInjection(dirtyFlags)
+        XCTAssertEqual(sanitized, cmdFlag)
 
         // 局域网截图共享帧编解码测试 (Tag 0x31)
         let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
@@ -813,6 +818,16 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertFalse(dedup.shouldAcceptAndMark(imagePNG: img1))
         XCTAssertTrue(dedup.shouldAcceptAndMark(imagePNG: img2))
         XCTAssertFalse(dedup.shouldAcceptAndMark(imagePNG: img2))
+
+        // 跨类型覆盖：文本 A -> 图片 -> 再次复制文本 A 必须放行
+        XCTAssertTrue(dedup.markSent(text: "Text-A"))
+        XCTAssertFalse(dedup.markSent(text: "Text-A"))
+        XCTAssertTrue(dedup.shouldAcceptAndMark(imagePNG: img1))
+        XCTAssertTrue(dedup.markSent(text: "Text-A"))
+
+        // 跨类型覆盖：文本 A -> 文件 -> 再次复制文本 A 必须放行
+        dedup.markFiles([URL(fileURLWithPath: "/tmp/demo.txt")])
+        XCTAssertTrue(dedup.markSent(text: "Text-A"))
     }
 
     func testAdjustedTextFontSizeBoundsAndSteps() {
