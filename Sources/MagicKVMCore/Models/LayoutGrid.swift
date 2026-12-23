@@ -235,4 +235,109 @@ public struct LayoutGridConfiguration: Codable, Equatable, Sendable {
         guard id != Self.localNodeID else { return }
         nodes.removeAll { $0.id == id }
     }
+
+    /// 返回指定对端相对锚点节点（默认本机）的权威方位（四向首个可达邻居）
+    public func edgeOfPeer(_ peerID: String, relativeTo anchorID: String = LayoutGridConfiguration.localNodeID) -> ScreenEdge? {
+        for edge in ScreenEdge.allCases {
+            if neighbor(of: anchorID, towards: edge)?.id == peerID {
+                return edge
+            }
+        }
+        return nil
+    }
+
+    /// 本机是否已配置多机拓扑（本机 + 至少 2 台对端设备）
+    public var isMultiPeerLayout: Bool {
+        nodes.count > 2
+    }
+}
+
+public struct LayoutGridPoint: Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct LayoutGridRect: Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public var midX: Double { x + width * 0.5 }
+    public var midY: Double { y + height * 0.5 }
+
+    public func insetBy(dx: Double, dy: Double) -> LayoutGridRect {
+        LayoutGridRect(x: x + dx, y: y + dy, width: width - 2 * dx, height: height - 2 * dy)
+    }
+
+    public func contains(_ p: LayoutGridPoint) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        return p.x >= x && p.x <= x + width && p.y >= y && p.y <= y + height
+    }
+}
+
+public enum LayoutGridDropTarget: Equatable, Sendable {
+    case cell(col: Int, row: Int)
+    case trash
+    case none
+}
+
+public struct LayoutGridCellSlot: Equatable, Sendable {
+    public var col: Int
+    public var row: Int
+    public var rect: LayoutGridRect
+
+    public init(col: Int, row: Int, rect: LayoutGridRect) {
+        self.col = col
+        self.row = row
+        self.rect = rect
+    }
+}
+
+public enum LayoutGridDragResolver {
+    /// 根据当前指针坐标解析网格拖拽落点（支持格位间缝隙最近吸附与垃圾桶容差）
+    public static func resolveTarget(
+        pointer: LayoutGridPoint,
+        isLocalNode: Bool,
+        trashRect: LayoutGridRect?,
+        boardRect: LayoutGridRect?,
+        cellRects: [LayoutGridCellSlot]
+    ) -> LayoutGridDropTarget {
+        if !isLocalNode, let trash = trashRect, trash.insetBy(dx: -8, dy: -8).contains(pointer) {
+            return .trash
+        }
+        guard let board = boardRect, board.insetBy(dx: -12, dy: -12).contains(pointer) else {
+            return .none
+        }
+        if let exact = cellRects.first(where: { $0.rect.contains(pointer) }) {
+            return .cell(col: exact.col, row: exact.row)
+        }
+        var best: LayoutGridCellSlot?
+        var bestDistSq = Double.infinity
+        for slot in cellRects {
+            let dx = pointer.x - slot.rect.midX
+            let dy = pointer.y - slot.rect.midY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                best = slot
+            }
+        }
+        if let nearest = best {
+            return .cell(col: nearest.col, row: nearest.row)
+        }
+        return .none
+    }
 }

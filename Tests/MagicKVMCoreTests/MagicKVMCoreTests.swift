@@ -1309,4 +1309,172 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(frame2.origin, CGPoint(x: 100, y: 100))
         XCTAssertEqual(frame2.end, CGPoint(x: 40, y: 50))
     }
+
+    func testLayoutGridDragResolverGapSnapAndTrashGuards() {
+        let trashRect = LayoutGridRect(x: 14, y: 14, width: 74, height: 54)
+        let boardRect = LayoutGridRect(x: 20, y: 80, width: 530, height: 306)
+        var slots: [LayoutGridCellSlot] = []
+        for row in 0..<3 {
+            for col in 0..<5 {
+                let rect = LayoutGridRect(
+                    x: 28 + Double(col) * 106,
+                    y: 88 + Double(row) * 104,
+                    width: 100,
+                    height: 98
+                )
+                slots.append(LayoutGridCellSlot(col: col, row: row, rect: rect))
+            }
+        }
+
+        // 1. 命中格位中心
+        XCTAssertEqual(
+            LayoutGridDragResolver.resolveTarget(
+                pointer: LayoutGridPoint(x: 78, y: 137),
+                isLocalNode: false,
+                trashRect: trashRect,
+                boardRect: boardRect,
+                cellRects: slots
+            ),
+            .cell(col: 0, row: 0)
+        )
+
+        // 2. 落在格位 (0,0) 与 (1,0) 之间的 6pt 缝隙里（x=130 偏向 (0,0)，x=132 偏向 (1,0)）
+        XCTAssertEqual(
+            LayoutGridDragResolver.resolveTarget(
+                pointer: LayoutGridPoint(x: 130, y: 137),
+                isLocalNode: false,
+                trashRect: trashRect,
+                boardRect: boardRect,
+                cellRects: slots
+            ),
+            .cell(col: 0, row: 0)
+        )
+        XCTAssertEqual(
+            LayoutGridDragResolver.resolveTarget(
+                pointer: LayoutGridPoint(x: 132, y: 137),
+                isLocalNode: false,
+                trashRect: trashRect,
+                boardRect: boardRect,
+                cellRects: slots
+            ),
+            .cell(col: 1, row: 0)
+        )
+
+        // 3. 非本机节点命中垃圾桶（含容差）；本机节点禁止拖入垃圾桶
+        XCTAssertEqual(
+            LayoutGridDragResolver.resolveTarget(
+                pointer: LayoutGridPoint(x: 10, y: 12),
+                isLocalNode: false,
+                trashRect: trashRect,
+                boardRect: boardRect,
+                cellRects: slots
+            ),
+            .trash
+        )
+        XCTAssertEqual(
+            LayoutGridDragResolver.resolveTarget(
+                pointer: LayoutGridPoint(x: 50, y: 40),
+                isLocalNode: true,
+                trashRect: trashRect,
+                boardRect: boardRect,
+                cellRects: slots
+            ),
+            .none
+        )
+
+        // 4. 拖出区域外返回 .none
+        XCTAssertEqual(
+            LayoutGridDragResolver.resolveTarget(
+                pointer: LayoutGridPoint(x: 800, y: 800),
+                isLocalNode: false,
+                trashRect: trashRect,
+                boardRect: boardRect,
+                cellRects: slots
+            ),
+            .none
+        )
+    }
+
+    func testLayoutGridEdgeOfPeerAndMultiPeerFlag() {
+        var grid = LayoutGridConfiguration.defaultConfig(localName: "Host", localPlatform: .macos)
+        XCTAssertFalse(grid.isMultiPeerLayout)
+
+        grid.upsertPeerNode(deviceID: "peer-win", name: "Win", platform: .windows, preferredEdge: .right)
+        XCTAssertFalse(grid.isMultiPeerLayout)
+        XCTAssertEqual(grid.edgeOfPeer("peer-win"), .right)
+
+        grid.upsertPeerNode(deviceID: "peer-mac2", name: "Mac2", platform: .macos, preferredEdge: .bottom)
+        XCTAssertTrue(grid.isMultiPeerLayout)
+        XCTAssertEqual(grid.edgeOfPeer("peer-mac2"), .bottom)
+
+        // 隔格移动后仍能沿列/行查询到权威方位
+        grid.moveNode(id: "peer-mac2", toCol: 2, row: 0)
+        XCTAssertEqual(grid.edgeOfPeer("peer-mac2"), .top)
+        XCTAssertNil(grid.edgeOfPeer("unknown-peer"))
+    }
+
+    func testAutoTrustedReconnectNeverEmitsAwaitingPairingState() throws {
+        let dirA = try makeTempDir()
+        let dirB = try makeTempDir()
+        let idA = try LocalIdentity.loadOrCreate(in: dirA, deviceName: "NodeA")
+        let idB = try LocalIdentity.loadOrCreate(in: dirB, deviceName: "NodeB")
+        let trustA = try TrustedPeerStore(directoryURL: dirA)
+        let trustB = try TrustedPeerStore(directoryURL: dirB)
+        try trustA.trust(TrustedPeer(deviceID: idB.deviceID, deviceName: idB.deviceName, identityPublicKeyBase64: idB.identityPublicKeyBase64))
+        try trustB.trust(TrustedPeer(deviceID: idA.deviceID, deviceName: idA.deviceName, identityPublicKeyBase64: idA.identityPublicKeyBase64))
+
+        final class Observer: NetworkManagerDelegate {
+            var states: [NetworkSessionState] = []
+            var port: UInt16?
+            let lock = NSLock()
+            let onPort: () -> Void
+            let onConnected: () -> Void
+            init(onPort: @escaping () -> Void, onConnected: @escaping () -> Void) {
+                self.onPort = onPort
+                self.onConnected = onConnected
+            }
+            func networkManager(_ manager: NetworkManager, didUpdateListeningPort port: UInt16?) {
+                lock.withLock { self.port = port }
+                if port != nil { onPort() }
+            }
+            func networkManager(_ manager: NetworkManager, didUpdateDiscoveredPeers peers: [DiscoveredPeer]) {}
+            func networkManager(_ manager: NetworkManager, didChangeSessionState state: NetworkSessionState) {
+                lock.withLock { states.append(state) }
+                if case .connected = state { onConnected() }
+            }
+            func networkManager(_ manager: NetworkManager, didUpdateConnectedPeers peers: [ConnectedPeerInfo]) {}
+            func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage, fromPeer peerID: String) {}
+            func networkManager(_ manager: NetworkManager, didEncounterError message: String, forPeer peerID: String?) {}
+        }
+
+        let listenExp = expectation(description: "NodeB listening")
+        let connExpA = expectation(description: "NodeA connected")
+        let connExpB = expectation(description: "NodeB connected")
+
+        let obsA = Observer(onPort: {}, onConnected: { connExpA.fulfill() })
+        var obsBRef: Observer?
+        let obsB = Observer(onPort: { listenExp.fulfill() }, onConnected: { connExpB.fulfill() })
+        obsBRef = obsB
+
+        let mgrA = NetworkManager(localIdentity: idA, trustedStore: trustA)
+        let mgrB = NetworkManager(localIdentity: idB, trustedStore: trustB)
+        mgrA.delegate = obsA
+        mgrB.delegate = obsB
+        defer {
+            mgrA.stop()
+            mgrB.stop()
+        }
+
+        mgrB.start(preferredPort: 0)
+        wait(for: [listenExp], timeout: 5.0)
+        let portB = try XCTUnwrap(obsBRef?.lock.withLock { obsBRef?.port })
+
+        mgrA.connect(host: "127.0.0.1", port: portB)
+        wait(for: [connExpA, connExpB], timeout: 5.0)
+
+        let statesA = obsA.lock.withLock { obsA.states }
+        let statesB = obsB.lock.withLock { obsB.states }
+        XCTAssertFalse(statesA.contains { if case .awaitingPairing = $0 { return true }; return false })
+        XCTAssertFalse(statesB.contains { if case .awaitingPairing = $0 { return true }; return false })
+    }
 }

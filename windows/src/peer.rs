@@ -984,7 +984,7 @@ impl PeerNetworkManager {
             Takeover {
                 old_conn: Option<Arc<PeerConnection>>,
                 send_accept: Option<Arc<PeerConnection>>,
-                next_state: NetworkSessionState,
+                observer_state: Option<NetworkSessionState>,
             },
         }
 
@@ -995,12 +995,18 @@ impl PeerNetworkManager {
                 | NetworkSessionState::Connected { remote_device_id, .. } => Some(remote_device_id.as_str()),
                 _ => None,
             };
+            let was_same_connected = matches!(
+                &st.session_state,
+                NetworkSessionState::Connected { remote_device_id, .. }
+                    if remote_device_id == &hello.device_id
+            );
             let same_trusted_peer = auto_trusted
                 && (st.last_connected_device_id.as_deref() == Some(hello.device_id.as_str())
                     || current_remote_id == Some(hello.device_id.as_str()));
 
             if st.active_conn.is_none() || same_trusted_peer {
                 let old_conn = st.active_conn.replace(Arc::clone(&cand_conn));
+                let remote_name = hello.device_name.clone();
                 let next_state = NetworkSessionState::AwaitingPairing {
                     remote_device_id: hello.device_id,
                     remote_name: hello.device_name,
@@ -1014,10 +1020,21 @@ impl PeerNetworkManager {
                 st.session_state = next_state.clone();
                 st.auto_reconnect_active = false;
                 st.reconnect_attempt = 0;
+                let observer_state = if auto_trusted {
+                    if was_same_connected {
+                        None
+                    } else {
+                        Some(NetworkSessionState::Connecting {
+                            target_name: remote_name,
+                        })
+                    }
+                } else {
+                    Some(next_state)
+                };
                 Decision::Takeover {
                     old_conn,
                     send_accept: if auto_trusted { Some(Arc::clone(&cand_conn)) } else { None },
-                    next_state,
+                    observer_state,
                 }
             } else {
                 Decision::Reject
@@ -1031,7 +1048,7 @@ impl PeerNetworkManager {
             Decision::Takeover {
                 old_conn,
                 send_accept,
-                next_state,
+                observer_state,
             } => {
                 let _ = self.bump_reconnect_generation();
                 if let Some(old) = old_conn {
@@ -1040,7 +1057,9 @@ impl PeerNetworkManager {
                 if let Some(c) = send_accept {
                     c.send(WireMessage::PairingDecision { accepted: true });
                 }
-                self.observer.on_session_state(next_state);
+                if let Some(obs) = observer_state {
+                    self.observer.on_session_state(obs);
+                }
             }
         }
     }
@@ -1058,6 +1077,7 @@ impl PeerNetworkManager {
             if conn_ptr != active_ptr {
                 return;
             }
+            let remote_name = hello.device_name.clone();
             let next = NetworkSessionState::AwaitingPairing {
                 remote_device_id: hello.device_id,
                 remote_name: hello.device_name,
@@ -1069,7 +1089,14 @@ impl PeerNetworkManager {
                 remote_accepted: false,
             };
             st.session_state = next.clone();
-            (if auto_trusted { st.active_conn.clone() } else { None }, next)
+            let obs_state = if auto_trusted {
+                NetworkSessionState::Connecting {
+                    target_name: remote_name,
+                }
+            } else {
+                next
+            };
+            (if auto_trusted { st.active_conn.clone() } else { None }, obs_state)
         };
 
         if let Some(c) = conn_to_send.0 {

@@ -1468,7 +1468,6 @@ impl WinCoordinator {
     }
 
     fn handle_session_state(&self, state: NetworkSessionState) {
-        let mut send_edge: Option<ScreenEdge> = None;
         let mut reset_reason: Option<String> = None;
         let mut connected_platform: Option<PeerPlatform> = None;
         let mut connected_flag = false;
@@ -1491,9 +1490,6 @@ impl WinCoordinator {
                     connected_platform = Some(*remote_platform);
                     connected_flag = true;
                     seamless_relay_active = Some(st.seamless_drag_relay_enabled && *remote_protocol_version >= 3);
-                    if st.did_initiate_conn {
-                        send_edge = Some(st.edge_towards_peer);
-                    }
                     st.did_initiate_conn = false;
 
                     let outgoing_ep = st.pending_outgoing_endpoint.take();
@@ -1548,11 +1544,6 @@ impl WinCoordinator {
         if connected_flag {
             self.capture.set_connected(true);
             self.clipboard.mark_current_handled();
-        }
-        if let Some(edge) = send_edge {
-            self.network.send(WireMessage::PeerEdgeConfig {
-                edge_towards_peer: edge,
-            });
         }
         if let Some(reason) = reset_reason {
             self.reset_kvm_and_transfers(&reason);

@@ -27,6 +27,13 @@ private struct NodeEditDraft: Identifiable {
     var manualPort: String
 }
 
+private struct DeskflowStageRectsKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 /// 现代多设备 5×3 空间拓扑舞台、热键配置与高级协同面板
 public struct DeskflowGridView: View {
     @ObservedObject var coordinator: AppCoordinator
@@ -39,6 +46,13 @@ public struct DeskflowGridView: View {
     @State private var editingDraft: NodeEditDraft?
     @State private var quickManualHost: String = ""
     @State private var quickManualPort: String = String(NetworkManager.defaultPort)
+
+    // 网格内 1:1 跟手手势拖拽状态
+    @State private var stageRects: [String: CGRect] = [:]
+    @State private var draggingNodeID: String?
+    @State private var draggingOriginRect: CGRect = .zero
+    @State private var dragTranslation: CGSize = .zero
+    @State private var dragTarget: LayoutGridDropTarget = .none
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -167,6 +181,14 @@ public struct DeskflowGridView: View {
                     }
                 }
                 .padding(8)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: DeskflowStageRectsKey.self,
+                            value: ["board": geo.frame(in: .named("deskflowStage"))]
+                        )
+                    }
+                )
                 .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -196,30 +218,79 @@ public struct DeskflowGridView: View {
                         lineWidth: 0.8
                     )
             )
+            .overlay {
+                if let draggingID = draggingNodeID,
+                   let dragNode = coordinator.layoutGrid.node(withID: draggingID),
+                   draggingOriginRect.width > 0 {
+                    let isLocal = dragNode.id == LayoutGridConfiguration.localNodeID
+                    let isOnline = coordinator.isNodeConnected(dragNode)
+                    let overTrash = dragTarget == .trash
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(cellBackground(hasNode: true, isLocal: isLocal, isOnline: isOnline, isTargeted: false, isHovered: false))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        overTrash
+                                            ? Color.red.opacity(0.85)
+                                            : cellBorderColor(hasNode: true, isLocal: isLocal, isOnline: isOnline, isTargeted: true, isHovered: false),
+                                        lineWidth: 1.5
+                                    )
+                            )
+                        gridNodeTile(dragNode, isHovered: false)
+                    }
+                    .frame(width: draggingOriginRect.width, height: draggingOriginRect.height)
+                    .scaleEffect(overTrash ? 0.88 : 1.03)
+                    .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
+                    .position(
+                        x: draggingOriginRect.midX + dragTranslation.width,
+                        y: draggingOriginRect.midY + dragTranslation.height
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
+            .coordinateSpace(name: "deskflowStage")
+            .onPreferenceChange(DeskflowStageRectsKey.self) { rects in
+                if stageRects != rects {
+                    stageRects = rects
+                }
+            }
+            .onDisappear {
+                resetNodeDragState()
+            }
 
             lanDiscoveryStrip
         }
     }
 
     private var trashDropBox: some View {
-        VStack(spacing: 4) {
-            Image(systemName: isTrashTargeted ? "trash.fill" : "trash")
+        let trashActive = isTrashTargeted || dragTarget == .trash
+        return VStack(spacing: 4) {
+            Image(systemName: trashActive ? "trash.fill" : "trash")
                 .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(isTrashTargeted ? .red : .white.opacity(0.68))
+                .foregroundStyle(trashActive ? .red : .white.opacity(0.68))
             Text("拖此移除")
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(isTrashTargeted ? .red.opacity(0.95) : .white.opacity(0.55))
+                .foregroundStyle(trashActive ? .red.opacity(0.95) : .white.opacity(0.55))
         }
         .frame(width: 74, height: 54)
         .background(
-            isTrashTargeted ? Color.red.opacity(0.20) : Color.white.opacity(0.045),
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: DeskflowStageRectsKey.self,
+                    value: ["trash": geo.frame(in: .named("deskflowStage"))]
+                )
+            }
+        )
+        .background(
+            trashActive ? Color.red.opacity(0.20) : Color.white.opacity(0.045),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isTrashTargeted ? Color.red.opacity(0.75) : Color.white.opacity(0.12),
-                    lineWidth: isTrashTargeted ? 1.2 : 0.7
+                    trashActive ? Color.red.opacity(0.75) : Color.white.opacity(0.12),
+                    lineWidth: trashActive ? 1.2 : 0.7
                 )
         )
         .onDrop(of: [UTType.text.identifier], isTargeted: $isTrashTargeted) { providers in
@@ -288,8 +359,10 @@ public struct DeskflowGridView: View {
     private func gridCell(col: Int, row: Int) -> some View {
         let key = "\(col)-\(row)"
         let node = coordinator.layoutGrid.node(atCol: col, row: row)
-        let isTargeted = targetedCellKey == key
-        let isHovered = hoveredCellKey == key
+        let isGestureTarget = dragTarget == .cell(col: col, row: row)
+        let isTargeted = targetedCellKey == key || isGestureTarget
+        let isBeingDragged = node != nil && draggingNodeID == node?.id
+        let isHovered = hoveredCellKey == key && draggingNodeID == nil
         let isLocal = node?.id == LayoutGridConfiguration.localNodeID
         let isOnline = node.map { coordinator.isNodeConnected($0) } ?? false
 
@@ -306,9 +379,7 @@ public struct DeskflowGridView: View {
 
             if let node {
                 gridNodeTile(node, isHovered: isHovered)
-                    .onDrag {
-                        NSItemProvider(object: "grid-node:\(node.id)" as NSString)
-                    }
+                    .opacity(isBeingDragged ? 0.22 : 1.0)
             } else {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .medium))
@@ -317,12 +388,54 @@ public struct DeskflowGridView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 98)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: DeskflowStageRectsKey.self,
+                    value: ["cell-\(key)": geo.frame(in: .named("deskflowStage"))]
+                )
+            }
+        )
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onHover { inside in
+            guard draggingNodeID == nil else { return }
             withAnimation(.easeOut(duration: 0.13)) {
                 hoveredCellKey = inside ? key : (hoveredCellKey == key ? nil : hoveredCellKey)
             }
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named("deskflowStage"))
+                .onChanged { value in
+                    guard let node else { return }
+                    if draggingNodeID == nil {
+                        draggingNodeID = node.id
+                        draggingOriginRect = stageRects["cell-\(key)"] ?? .zero
+                        hoveredCellKey = nil
+                    }
+                    guard draggingNodeID == node.id else { return }
+                    dragTranslation = value.translation
+                    dragTarget = resolveNodeDragTarget(pointer: value.location, isLocalNode: isLocal)
+                }
+                .onEnded { value in
+                    guard let activeID = draggingNodeID, activeID == node?.id else { return }
+                    let finalTarget = resolveNodeDragTarget(pointer: value.location, isLocalNode: isLocal)
+                    switch finalTarget {
+                    case .trash:
+                        if !isLocal {
+                            coordinator.removeGridNode(id: activeID)
+                        }
+                    case .cell(let targetCol, let targetRow):
+                        if (targetCol, targetRow) != (col, row) {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                                coordinator.moveGridNode(id: activeID, toCol: targetCol, row: targetRow)
+                            }
+                        }
+                    case .none:
+                        break
+                    }
+                    resetNodeDragState()
+                }
+        )
         .onTapGesture(count: 2) {
             if let node {
                 if node.id != LayoutGridConfiguration.localNodeID {
@@ -354,6 +467,42 @@ public struct DeskflowGridView: View {
         )) { providers in
             handleDropToCell(providers: providers, col: col, row: row)
         }
+    }
+
+    private func resolveNodeDragTarget(pointer: CGPoint, isLocalNode: Bool) -> LayoutGridDropTarget {
+        let trash = stageRects["trash"].map {
+            LayoutGridRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height)
+        }
+        let board = stageRects["board"].map {
+            LayoutGridRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height)
+        }
+        var slots: [LayoutGridCellSlot] = []
+        slots.reserveCapacity(LayoutGridConfiguration.rows * LayoutGridConfiguration.columns)
+        for r in 0..<LayoutGridConfiguration.rows {
+            for c in 0..<LayoutGridConfiguration.columns {
+                if let rect = stageRects["cell-\(c)-\(r)"] {
+                    slots.append(LayoutGridCellSlot(
+                        col: c,
+                        row: r,
+                        rect: LayoutGridRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+                    ))
+                }
+            }
+        }
+        return LayoutGridDragResolver.resolveTarget(
+            pointer: LayoutGridPoint(x: pointer.x, y: pointer.y),
+            isLocalNode: isLocalNode,
+            trashRect: trash,
+            boardRect: board,
+            cellRects: slots
+        )
+    }
+
+    private func resetNodeDragState() {
+        draggingNodeID = nil
+        draggingOriginRect = .zero
+        dragTranslation = .zero
+        dragTarget = .none
     }
 
     private func cellBackground(hasNode: Bool, isLocal: Bool, isOnline: Bool, isTargeted: Bool, isHovered: Bool) -> Color {

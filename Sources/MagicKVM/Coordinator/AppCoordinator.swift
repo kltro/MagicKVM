@@ -226,6 +226,9 @@ public final class AppCoordinator: ObservableObject {
     // 5×3 Deskflow 拓扑布局与多机控制状态
     @Published public var layoutGrid: LayoutGridConfiguration {
         didSet {
+            if !isApplyingRemoteEdgeSync {
+                lastIncomingPeerByEdge.removeAll()
+            }
             persistLayoutGrid()
             syncInputCaptureLocalEdges()
             syncPeerEdgeConfigsToConnectedPeers()
@@ -1135,17 +1138,21 @@ public final class AppCoordinator: ObservableObject {
         return nil
     }
 
-    private func syncPeerEdgeConfigsToConnectedPeers() {
+    private func syncPeerEdgeConfigsToConnectedPeers(onlyPeerIDs: Set<String>? = nil) {
         guard !isApplyingRemoteEdgeSync, !connectedPeers.isEmpty else { return }
         let activeIDs = connectedIDSet()
         lastSentEdgeConfigByPeer = lastSentEdgeConfigByPeer.filter { activeIDs.contains($0.key) }
 
         for edge in ScreenEdge.allCases {
-            if let peer = peerForEdge(edge) {
-                if lastSentEdgeConfigByPeer[peer.deviceID] != edge {
-                    lastSentEdgeConfigByPeer[peer.deviceID] = edge
-                    networkManager.send(.peerEdgeConfig(edgeTowardsPeer: edge), to: peer.deviceID)
-                }
+            guard let node = layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: edge),
+                  let peer = connectedPeers.first(where: { $0.deviceID == node.id })
+            else { continue }
+            if let filter = onlyPeerIDs, !filter.contains(peer.deviceID) {
+                continue
+            }
+            if lastSentEdgeConfigByPeer[peer.deviceID] != edge {
+                lastSentEdgeConfigByPeer[peer.deviceID] = edge
+                networkManager.send(.peerEdgeConfig(edgeTowardsPeer: edge), to: peer.deviceID)
             }
         }
     }
@@ -1431,10 +1438,16 @@ extension AppCoordinator: NetworkManagerDelegate {
                     } else {
                         self.syncInputCaptureLocalEdges()
                     }
+                    var eligibleIDs: Set<String> = []
                     for newPeer in newlyConnected {
-                        self.lastSentEdgeConfigByPeer.removeValue(forKey: newPeer.deviceID)
+                        if self.layoutGrid.isMultiPeerLayout || !newPeer.isOutgoing {
+                            self.lastSentEdgeConfigByPeer.removeValue(forKey: newPeer.deviceID)
+                            eligibleIDs.insert(newPeer.deviceID)
+                        }
                     }
-                    self.syncPeerEdgeConfigsToConnectedPeers()
+                    if !eligibleIDs.isEmpty {
+                        self.syncPeerEdgeConfigsToConnectedPeers(onlyPeerIDs: eligibleIDs)
+                    }
                 } else {
                     self.syncInputCaptureLocalEdges()
                 }
@@ -1499,21 +1512,32 @@ extension AppCoordinator: NetworkManagerDelegate {
         case .peerEdgeConfig(let peerEdge):
             let localEdge = peerEdge.opposite
             lastIncomingPeerByEdge[localEdge] = peerID
-            isApplyingRemoteEdgeSync = true
-            var updatedGrid = layoutGrid
-            updatedGrid.placePeer(
-                peerID,
-                name: senderName,
-                platform: senderPeer?.platform ?? .macos,
-                onEdgeOfLocal: localEdge
-            )
-            layoutGrid = updatedGrid
-            if connectedPeers.count <= 1 {
-                edgeTowardsPeer = localEdge
+            if layoutGrid.isMultiPeerLayout && layoutGrid.node(withID: peerID) != nil {
+                // 多机主机为拓扑权威，拒绝单台从机用旧方位覆盖已排好的多机 5×3 布局，仅单次校准对端方向
+                if let myEdge = layoutGrid.edgeOfPeer(peerID),
+                   myEdge != localEdge,
+                   lastSentEdgeConfigByPeer[peerID] != myEdge {
+                    lastSentEdgeConfigByPeer[peerID] = myEdge
+                    networkManager.send(.peerEdgeConfig(edgeTowardsPeer: myEdge), to: peerID)
+                }
             } else {
-                syncInputCaptureLocalEdges()
+                isApplyingRemoteEdgeSync = true
+                lastSentEdgeConfigByPeer[peerID] = localEdge
+                var updatedGrid = layoutGrid
+                updatedGrid.placePeer(
+                    peerID,
+                    name: senderName,
+                    platform: senderPeer?.platform ?? .macos,
+                    onEdgeOfLocal: localEdge
+                )
+                layoutGrid = updatedGrid
+                if connectedPeers.count <= 1 {
+                    edgeTowardsPeer = localEdge
+                } else {
+                    syncInputCaptureLocalEdges()
+                }
+                isApplyingRemoteEdgeSync = false
             }
-            isApplyingRemoteEdgeSync = false
 
         case .enterRemote(let returnEdge, let normalizedPos):
             activateIncomingControlSession(
@@ -1739,7 +1763,8 @@ extension AppCoordinator: NetworkManagerDelegate {
         edgeDropPanel.hidePanel()
         resetRemoteDragState()
 
-        if layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: returnEdge)?.id != peerID {
+        if !(layoutGrid.isMultiPeerLayout && layoutGrid.node(withID: peerID) != nil),
+           layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: returnEdge)?.id != peerID {
             isApplyingRemoteEdgeSync = true
             var updatedGrid = layoutGrid
             updatedGrid.placePeer(

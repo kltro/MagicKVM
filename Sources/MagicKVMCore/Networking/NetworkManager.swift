@@ -112,7 +112,8 @@ public final class NetworkManager: @unchecked Sendable {
             protocolVersion: Int,
             pairingCode: String,
             localAccepted: Bool,
-            remoteAccepted: Bool
+            remoteAccepted: Bool,
+            isAutoTrusted: Bool
         )
         case connected(info: ConnectedPeerInfo, publicKey: String)
     }
@@ -365,7 +366,7 @@ public final class NetworkManager: @unchecked Sendable {
                 switch slot.phase {
                 case .connected(let info, _) where info.deviceID == peerID:
                     return connID
-                case .awaitingPairing(let rid, _, _, _, _, _, _, _) where rid == peerID:
+                case .awaitingPairing(let rid, _, _, _, _, _, _, _, _) where rid == peerID:
                     return connID
                 default:
                     return nil
@@ -451,7 +452,8 @@ public final class NetworkManager: @unchecked Sendable {
                     let protocolVersion,
                     let code,
                     _,
-                    let remoteAccepted
+                    let remoteAccepted,
+                    _
                   ) = slot.phase
             else {
                 return
@@ -490,7 +492,8 @@ public final class NetworkManager: @unchecked Sendable {
                     protocolVersion: protocolVersion,
                     pairingCode: code,
                     localAccepted: true,
-                    remoteAccepted: false
+                    remoteAccepted: false,
+                    isAutoTrusted: false
                 )
                 self.slots[cid] = slot
                 self.publishStateLocked()
@@ -889,7 +892,8 @@ public final class NetworkManager: @unchecked Sendable {
                     protocolVersion: remoteHello.protocolVersion,
                     pairingCode: pairingCode,
                     localAccepted: true,
-                    remoteAccepted: false
+                    remoteAccepted: false,
+                    isAutoTrusted: true
                 )
             } else {
                 slot.phase = .awaitingPairing(
@@ -900,7 +904,8 @@ public final class NetworkManager: @unchecked Sendable {
                     protocolVersion: remoteHello.protocolVersion,
                     pairingCode: pairingCode,
                     localAccepted: false,
-                    remoteAccepted: false
+                    remoteAccepted: false,
+                    isAutoTrusted: false
                 )
             }
             slots[connID] = slot
@@ -952,6 +957,7 @@ public final class NetworkManager: @unchecked Sendable {
                 let protocolVersion,
                 let code,
                 let localAccepted,
+                _,
                 _
               ) = slot.phase
         else {
@@ -987,7 +993,8 @@ public final class NetworkManager: @unchecked Sendable {
                 protocolVersion: protocolVersion,
                 pairingCode: code,
                 localAccepted: false,
-                remoteAccepted: true
+                remoteAccepted: true,
+                isAutoTrusted: false
             )
             slots[connID] = slot
             publishStateLocked()
@@ -1072,7 +1079,7 @@ public final class NetworkManager: @unchecked Sendable {
         switch phase {
         case .connecting:
             return nil
-        case .awaitingPairing(let rid, _, _, _, _, _, _, _):
+        case .awaitingPairing(let rid, _, _, _, _, _, _, _, _):
             return rid
         case .connected(let info, _):
             return info.deviceID
@@ -1081,7 +1088,9 @@ public final class NetworkManager: @unchecked Sendable {
 
     private func currentPairingConnIDLocked() -> UUID? {
         for cid in slotOrder.reversed() {
-            if let slot = slots[cid], case .awaitingPairing = slot.phase {
+            if let slot = slots[cid],
+               case .awaitingPairing(_, _, _, _, _, _, _, _, let isAutoTrusted) = slot.phase,
+               !isAutoTrusted {
                 return cid
             }
         }
@@ -1148,16 +1157,23 @@ public final class NetworkManager: @unchecked Sendable {
                         remotePublicKey: pubKey
                     )
                 }
-            case .awaitingPairing(let rid, let rname, let rplat, let rkey, _, let code, let localAcc, let remAcc):
-                pairingState = .awaitingPairing(
-                    remoteDeviceID: rid,
-                    remoteName: rname,
-                    remotePlatform: rplat,
-                    remotePublicKey: rkey,
-                    pairingCode: code,
-                    localAccepted: localAcc,
-                    remoteAccepted: remAcc
-                )
+            case .awaitingPairing(let rid, let rname, let rplat, let rkey, _, let code, let localAcc, let remAcc, let isAutoTrusted):
+                if isAutoTrusted {
+                    // 已信任设备在等待对端自动确认的数毫秒内保持 connecting，避免 UI 闪现配对卡片
+                    if connectingState == nil {
+                        connectingState = .connecting(targetName: rname)
+                    }
+                } else {
+                    pairingState = .awaitingPairing(
+                        remoteDeviceID: rid,
+                        remoteName: rname,
+                        remotePlatform: rplat,
+                        remotePublicKey: rkey,
+                        pairingCode: code,
+                        localAccepted: localAcc,
+                        remoteAccepted: remAcc
+                    )
+                }
             case .connecting(let target):
                 if connectingState == nil {
                     connectingState = .connecting(targetName: target)
