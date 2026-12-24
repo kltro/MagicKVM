@@ -459,6 +459,21 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(unchanged.keyCode, CrossPlatformKeyMap.macLeftControl)
         XCTAssertEqual(unchanged.flags, ctrlFlag)
 
+        let rawWinNoSwap = CrossPlatformKeyMap.remapForLocalMac(
+            keyCode: CrossPlatformKeyMap.macLeftControl,
+            flags: ctrlFlag,
+            remotePlatform: .windows,
+            smartMapping: false
+        )
+        XCTAssertEqual(rawWinNoSwap.keyCode, CrossPlatformKeyMap.macLeftControl)
+        XCTAssertEqual(rawWinNoSwap.flags, ctrlFlag)
+
+        // smartModifierMappingConfig (v4) 编解码往返
+        for flag in [false, true] {
+            let cfgMsg = WireMessage.smartModifierMappingConfig(enabled: flag)
+            XCTAssertEqual(try WireMessageCodec.decode(try WireMessageCodec.encode(cfgMsg)), cfgMsg)
+        }
+
         // 剥离 maskNonCoalesced 及主控端私有设备位，保留标准修饰键位
         let dirtyFlags = cmdFlag | CGEventFlags.maskNonCoalesced.rawValue | 0x0000_0008
         let sanitized = CrossPlatformKeyMap.sanitizeFlagsForMacInjection(dirtyFlags)
@@ -1150,8 +1165,8 @@ final class MagicKVMCoreTests: XCTestCase {
     }
 
     func testDragRelayProtocolCodecAndPermanentDropRetention() throws {
-        // 1. 协议 v3 与 dragRelayStart / dragRelayCancel 编解码一致性
-        XCTAssertEqual(SessionCrypto.protocolVersion, 3)
+        // 1. 协议 v4 与 dragRelayStart / dragRelayCancel 编解码一致性
+        XCTAssertEqual(SessionCrypto.protocolVersion, 4)
 
         let startMsg = WireMessage.dragRelayStart(
             batchID: "RELAY-001",

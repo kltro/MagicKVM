@@ -251,6 +251,9 @@ pub enum WireMessage {
     PeerEdgeConfig {
         edge_towards_peer: ScreenEdge,
     },
+    SmartModifierMappingConfig {
+        enabled: bool,
+    },
     EnterRemote {
         return_edge: ScreenEdge,
         normalized_pos: f64,
@@ -351,6 +354,8 @@ enum JsonEnvelope {
         #[serde(rename = "edgeTowardsPeer")]
         edge_towards_peer: ScreenEdge,
     },
+    #[serde(rename = "smartModifierMappingConfig")]
+    SmartModifierMappingConfig { enabled: bool },
     #[serde(rename = "enterRemote")]
     EnterRemote {
         #[serde(rename = "returnEdge")]
@@ -542,6 +547,9 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
                 edge_towards_peer: *edge_towards_peer,
             })
         }
+        WireMessage::SmartModifierMappingConfig { enabled } => {
+            encode_json(&JsonEnvelope::SmartModifierMappingConfig { enabled: *enabled })
+        }
         WireMessage::EnterRemote {
             return_edge,
             normalized_pos,
@@ -615,6 +623,9 @@ pub fn decode_wire_message(data: &[u8]) -> Result<WireMessage, String> {
                 }
                 JsonEnvelope::PeerEdgeConfig { edge_towards_peer } => {
                     WireMessage::PeerEdgeConfig { edge_towards_peer }
+                }
+                JsonEnvelope::SmartModifierMappingConfig { enabled } => {
+                    WireMessage::SmartModifierMappingConfig { enabled }
                 }
                 JsonEnvelope::EnterRemote {
                     return_edge,

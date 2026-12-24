@@ -2349,7 +2349,7 @@ fn draw_subtab_advanced(
     draw_toggle_row(
         canvas, texts, st, lx, cy, row_w, s,
         "Mac ↔ Windows 自动互映 ⌘ Command 与 Ctrl 快捷键",
-        "跨系统操控时自动保持一致的复制 / 粘贴 / 全选肌肉记忆",
+        "关闭时保持原键位（Control → Ctrl、⌘ → Win）；开启后 Mac ⌘ 与 Windows Ctrl 自动互换（双端同步生效）",
         snap.smart_modifier_mapping,
         UiAction::ToggleSmartKeys,
     );

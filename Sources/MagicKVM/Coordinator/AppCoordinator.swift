@@ -277,6 +277,11 @@ public final class AppCoordinator: ObservableObject {
         didSet {
             defaults.set(isSmartModifierMappingEnabled, forKey: Keys.smartModifierMappingEnabled)
             inputInjector.isSmartModifierMappingEnabled = isSmartModifierMappingEnabled
+            if !isApplyingRemoteModifierSync {
+                for peer in connectedPeers where peer.protocolVersion >= 4 {
+                    networkManager.send(.smartModifierMappingConfig(enabled: isSmartModifierMappingEnabled), to: peer.deviceID)
+                }
+            }
         }
     }
     @Published public var isAutoReconnectEnabled: Bool {
@@ -349,6 +354,7 @@ public final class AppCoordinator: ObservableObject {
     private var workspaceAppObserver: NSObjectProtocol?
     private var knownConnectedPeerIDs: Set<String> = []
     private var isApplyingRemoteEdgeSync = false
+    private var isApplyingRemoteModifierSync = false
     private var hasPromptedAccessibilityOnRemoteRequest = false
     private var activeControlledPeerID: String?
     private var activeControllerPeerID: String?
@@ -370,7 +376,7 @@ public final class AppCoordinator: ObservableObject {
         static let edgeDropEnabled = "MagicKVM.edgeDropEnabled"
         static let seamlessDragRelayEnabled = "MagicKVM.seamlessDragRelayEnabled"
         static let clipboardSyncEnabled = "MagicKVM.clipboardSyncEnabled"
-        static let smartModifierMappingEnabled = "MagicKVM.smartModifierMappingEnabled"
+        static let smartModifierMappingEnabled = "MagicKVM.smartModifierMappingEnabled.v2"
         static let autoReconnectEnabled = "MagicKVM.autoReconnectEnabled"
         static let f1ScreenshotEnabled = "MagicKVM.f1ScreenshotEnabled"
         static let cmdShiftAScreenshotEnabled = "MagicKVM.cmdShiftAScreenshotEnabled"
@@ -402,7 +408,7 @@ public final class AppCoordinator: ObservableObject {
         let initialDropEnabled = defaults.object(forKey: Keys.edgeDropEnabled) as? Bool ?? true
         let initialSeamlessDragRelay = defaults.object(forKey: Keys.seamlessDragRelayEnabled) as? Bool ?? true
         let initialClipboardEnabled = defaults.object(forKey: Keys.clipboardSyncEnabled) as? Bool ?? true
-        let initialSmartModifier = defaults.object(forKey: Keys.smartModifierMappingEnabled) as? Bool ?? true
+        let initialSmartModifier = defaults.object(forKey: Keys.smartModifierMappingEnabled) as? Bool ?? false
         let initialAutoReconnect = defaults.object(forKey: Keys.autoReconnectEnabled) as? Bool ?? true
         let initialF1Screenshot = defaults.object(forKey: Keys.f1ScreenshotEnabled) as? Bool ?? false
         let initialCmdShiftAScreenshot = defaults.object(forKey: Keys.cmdShiftAScreenshotEnabled) as? Bool ?? false
@@ -1444,6 +1450,12 @@ extension AppCoordinator: NetworkManagerDelegate {
                             self.lastSentEdgeConfigByPeer.removeValue(forKey: newPeer.deviceID)
                             eligibleIDs.insert(newPeer.deviceID)
                         }
+                        if newPeer.protocolVersion >= 4 && (self.layoutGrid.isMultiPeerLayout || !newPeer.isOutgoing || newPeer.platform == .windows) {
+                            self.networkManager.send(
+                                .smartModifierMappingConfig(enabled: self.isSmartModifierMappingEnabled),
+                                to: newPeer.deviceID
+                            )
+                        }
                     }
                     if !eligibleIDs.isEmpty {
                         self.syncPeerEdgeConfigsToConnectedPeers(onlyPeerIDs: eligibleIDs)
@@ -1538,6 +1550,11 @@ extension AppCoordinator: NetworkManagerDelegate {
                 }
                 isApplyingRemoteEdgeSync = false
             }
+
+        case .smartModifierMappingConfig(let enabled):
+            isApplyingRemoteModifierSync = true
+            isSmartModifierMappingEnabled = enabled
+            isApplyingRemoteModifierSync = false
 
         case .enterRemote(let returnEdge, let normalizedPos):
             activateIncomingControlSession(

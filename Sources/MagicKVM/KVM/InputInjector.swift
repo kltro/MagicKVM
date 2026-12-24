@@ -42,7 +42,7 @@ public final class InputInjector: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var _remotePlatform: PeerPlatform = .macos
-    private var _isSmartModifierMappingEnabled: Bool = true
+    private var _isSmartModifierMappingEnabled: Bool = false
     private var _isF1ScreenshotEnabled: Bool = false
     private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _isReceivingRemoteControl: Bool = false

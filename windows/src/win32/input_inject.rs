@@ -81,7 +81,7 @@ impl InputInjector {
             state: Mutex::new(InjectorState {
                 is_receiving: false,
                 remote_platform: PeerPlatform::Macos,
-                smart_modifier_mapping: true,
+                smart_modifier_mapping: false,
                 return_edge: ScreenEdge::Left,
                 exit_edges_mask: ScreenEdge::Left.bit_mask(),
                 is_multi_protocol: false,

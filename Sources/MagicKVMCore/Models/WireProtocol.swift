@@ -64,6 +64,7 @@ public enum WireMessage: Sendable, Equatable {
     case handshakeHello(HandshakeHello)
     case pairingDecision(accepted: Bool)
     case peerEdgeConfig(edgeTowardsPeer: ScreenEdge)
+    case smartModifierMappingConfig(enabled: Bool)
 
     // KVM 会话切换
     case enterRemote(returnEdge: ScreenEdge, normalizedPos: Double)
@@ -140,6 +141,7 @@ public enum WireMessageCodec {
         case handshakeHello(HandshakeHello)
         case pairingDecision(accepted: Bool)
         case peerEdgeConfig(edgeTowardsPeer: ScreenEdge)
+        case smartModifierMappingConfig(enabled: Bool)
         case enterRemote(returnEdge: ScreenEdge, normalizedPos: Double)
         case leaveRemote(normalizedPos: Double)
         case clipboardText(String)
@@ -155,6 +157,7 @@ public enum WireMessageCodec {
             case hello
             case accepted
             case edgeTowardsPeer
+            case enabled
             case returnEdge
             case normalizedPos
             case text
@@ -171,6 +174,7 @@ public enum WireMessageCodec {
             case handshakeHello
             case pairingDecision
             case peerEdgeConfig
+            case smartModifierMappingConfig
             case enterRemote
             case leaveRemote
             case clipboardText
@@ -192,6 +196,8 @@ public enum WireMessageCodec {
                 self = .pairingDecision(accepted: try container.decode(Bool.self, forKey: .accepted))
             case .peerEdgeConfig:
                 self = .peerEdgeConfig(edgeTowardsPeer: try container.decode(ScreenEdge.self, forKey: .edgeTowardsPeer))
+            case .smartModifierMappingConfig:
+                self = .smartModifierMappingConfig(enabled: try container.decode(Bool.self, forKey: .enabled))
             case .enterRemote:
                 self = .enterRemote(
                     returnEdge: try container.decode(ScreenEdge.self, forKey: .returnEdge),
@@ -239,6 +245,9 @@ public enum WireMessageCodec {
             case .peerEdgeConfig(let edge):
                 try container.encode(MessageType.peerEdgeConfig, forKey: .type)
                 try container.encode(edge, forKey: .edgeTowardsPeer)
+            case .smartModifierMappingConfig(let enabled):
+                try container.encode(MessageType.smartModifierMappingConfig, forKey: .type)
+                try container.encode(enabled, forKey: .enabled)
             case .enterRemote(let returnEdge, let normalizedPos):
                 try container.encode(MessageType.enterRemote, forKey: .type)
                 try container.encode(returnEdge, forKey: .returnEdge)
@@ -361,6 +370,8 @@ public enum WireMessageCodec {
             return try encodeJSON(.pairingDecision(accepted: accepted))
         case .peerEdgeConfig(let edge):
             return try encodeJSON(.peerEdgeConfig(edgeTowardsPeer: edge))
+        case .smartModifierMappingConfig(let enabled):
+            return try encodeJSON(.smartModifierMappingConfig(enabled: enabled))
         case .enterRemote(let returnEdge, let normalizedPos):
             return try encodeJSON(.enterRemote(returnEdge: returnEdge, normalizedPos: normalizedPos))
         case .leaveRemote(let normalizedPos):
@@ -397,6 +408,7 @@ public enum WireMessageCodec {
             case .handshakeHello(let hello): return .handshakeHello(hello)
             case .pairingDecision(let accepted): return .pairingDecision(accepted: accepted)
             case .peerEdgeConfig(let edge): return .peerEdgeConfig(edgeTowardsPeer: edge)
+            case .smartModifierMappingConfig(let enabled): return .smartModifierMappingConfig(enabled: enabled)
             case .enterRemote(let returnEdge, let pos): return .enterRemote(returnEdge: returnEdge, normalizedPos: pos)
             case .leaveRemote(let pos): return .leaveRemote(normalizedPos: pos)
             case .clipboardText(let text): return .clipboardText(text)

@@ -74,7 +74,10 @@ struct AppSettings {
     #[serde(default = "default_true")]
     seamless_drag_relay_enabled: bool,
     clipboard_sync_enabled: bool,
+    #[serde(default)]
     smart_modifier_mapping: bool,
+    #[serde(default)]
+    smart_modifier_mapping_v2: Option<bool>,
     #[serde(default)]
     f1_screenshot_enabled: bool,
     #[serde(default = "default_true")]
@@ -774,12 +777,17 @@ impl WinCoordinator {
     }
 
     pub fn set_smart_modifier_mapping(&self, enabled: bool) {
-        {
+        let should_send = {
             let mut st = self.inner.lock().unwrap();
             st.smart_modifier_mapping = enabled;
             save_settings_locked(&self.config_dir, &st);
-        }
+            matches!(st.session_state, NetworkSessionState::Connected { .. }) && st.connected_protocol_version >= 4
+        };
         self.injector.set_smart_modifier_mapping(enabled);
+        if should_send {
+            self.network
+                .send(WireMessage::SmartModifierMappingConfig { enabled });
+        }
         self.notify_ui();
     }
 
@@ -1565,6 +1573,15 @@ impl WinCoordinator {
                 self.capture.set_edge_towards_peer(opp);
                 self.notify_ui();
             }
+            WireMessage::SmartModifierMappingConfig { enabled } => {
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.smart_modifier_mapping = enabled;
+                    save_settings_locked(&self.config_dir, &st);
+                }
+                self.injector.set_smart_modifier_mapping(enabled);
+                self.notify_ui();
+            }
             WireMessage::EnterRemote {
                 return_edge,
                 normalized_pos,
@@ -2037,7 +2054,8 @@ fn default_screenshots_dir() -> PathBuf {
 fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &PathBuf) -> AppSettings {
     let file = dir.join("settings.json");
     if let Ok(raw) = fs::read_to_string(&file) {
-        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+        if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            parsed.smart_modifier_mapping = parsed.smart_modifier_mapping_v2.unwrap_or(false);
             return parsed;
         }
     }
@@ -2046,7 +2064,8 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &Pat
         edge_drop_enabled: true,
         seamless_drag_relay_enabled: true,
         clipboard_sync_enabled: true,
-        smart_modifier_mapping: true,
+        smart_modifier_mapping: false,
+        smart_modifier_mapping_v2: Some(false),
         f1_screenshot_enabled: false,
         auto_pin_remote_screenshot: true,
         auto_save_screenshot: false,
@@ -2066,6 +2085,7 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
         seamless_drag_relay_enabled: st.seamless_drag_relay_enabled,
         clipboard_sync_enabled: st.clipboard_sync_enabled,
         smart_modifier_mapping: st.smart_modifier_mapping,
+        smart_modifier_mapping_v2: Some(st.smart_modifier_mapping),
         f1_screenshot_enabled: st.f1_screenshot_enabled,
         auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
         auto_save_screenshot: st.auto_save_screenshot,

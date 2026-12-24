@@ -872,7 +872,7 @@ public struct DeskflowGridView: View {
                 )
                 ConsoleToggleRow(
                     "Mac ↔ Windows 自动互映 ⌘ Command 与 Ctrl 快捷键",
-                    subtitle: "跨平台操控时保持熟悉的复制/粘贴/撤销肌肉记忆",
+                    subtitle: "关闭时保持原键位（Control → Ctrl、⌘ → Win）；开启后 Mac ⌘ 与 Windows Ctrl 自动互换（双端同步生效）",
                     isOn: $coordinator.isSmartModifierMappingEnabled
                 )
                 ConsoleToggleRow(

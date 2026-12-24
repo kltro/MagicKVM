@@ -84,7 +84,18 @@ fn test_rust_keymap_and_geometry() {
         mac_keycode_to_win_vk(MAC_VK_COMMAND, PeerPlatform::Macos, false),
         Some((VK_LWIN, true))
     );
+    assert_eq!(
+        mac_keycode_to_win_vk(MAC_VK_CONTROL, PeerPlatform::Macos, false),
+        Some((VK_LCONTROL, false))
+    );
     assert_eq!(win_vk_to_mac_keycode(VK_CONTROL, false), Some(MAC_VK_CONTROL));
+
+    // SmartModifierMappingConfig (v4) 编解码往返
+    for enabled in [false, true] {
+        let cfg = WireMessage::SmartModifierMappingConfig { enabled };
+        let enc_cfg = encode_wire_message(&cfg).unwrap();
+        assert_eq!(decode_wire_message(&enc_cfg).unwrap(), cfg);
+    }
 
     // mDNS 报文构造无 panic 且包含服务名
     let q = build_ptr_query("_magickvm._tcp.local");
