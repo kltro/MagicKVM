@@ -47,6 +47,8 @@ pub const WM_APP_SHOW_REMOTE_PIN: u32 = WM_APP + 13;
 pub const WM_APP_TRIGGER_SNIP: u32 = WM_APP + 14;
 pub const WM_APP_EDGE_DROP_FORCE_HIDE: u32 = WM_APP + 15;
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 16;
+pub const WM_APP_APPLY_CLIPBOARD: u32 = WM_APP + 17;
+pub const WM_APP_SYNC_LOCAL_CLIPBOARD: u32 = WM_APP + 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvmRole {
@@ -442,15 +444,13 @@ impl WinCoordinator {
                 .name("magickvm-clipboard-apply".into())
                 .spawn(move || {
                     while let Ok(payload) = clipboard_rx.recv() {
-                        match payload {
-                            ClipboardPayload::Text(text) => {
-                                clipboard_worker_bridge.apply_remote_text(&text);
-                            }
-                            ClipboardPayload::ImagePNG(png) => {
-                                clipboard_worker_bridge.apply_remote_image_png(&png);
-                            }
-                            ClipboardPayload::Files(paths) => {
-                                clipboard_worker_bridge.apply_remote_files(&paths);
+                        if let Some(prepared) = ClipboardBridge::prepare_remote_write(payload) {
+                            clipboard_worker_bridge.set_pending_remote_write(prepared);
+                            let hwnd = clipboard_worker_bridge.owner_hwnd_raw();
+                            if !hwnd.is_null() {
+                                unsafe {
+                                    let _ = PostMessageW(hwnd, WM_APP_APPLY_CLIPBOARD, 0, 0);
+                                }
                             }
                         }
                     }
@@ -550,6 +550,9 @@ impl WinCoordinator {
     pub fn set_ui_hwnd(&self, hwnd: HWND) {
         self.inner.lock().unwrap().ui_hwnd = hwnd as usize;
         self.clipboard.set_owner_hwnd(hwnd);
+        if self.clipboard.has_pending_remote_write() {
+            self.post_apply_remote_clipboard();
+        }
     }
 
     pub fn edge_drop_context(&self) -> Option<(ScreenEdge, Option<(i32, i32)>, String, bool)> {
@@ -567,7 +570,24 @@ impl WinCoordinator {
     }
 
     pub fn copy_local_text_to_clipboard(&self, text: &str) {
-        self.clipboard.apply_remote_text(text);
+        self.clipboard.write_local_text_on_gui_thread(text);
+    }
+
+    pub fn on_apply_remote_clipboard(&self) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.clipboard.flush_pending_remote_write_on_gui_thread();
+    }
+
+    pub fn on_session_unlocked(&self) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.clipboard.has_pending_remote_write() {
+            crate::diagnostics::info("clipboard", "检测到桌面解锁或会话恢复，立即补写待同步远端剪贴板");
+            let _ = self.clipboard.flush_pending_remote_write_on_gui_thread();
+        }
     }
 
     pub fn on_local_clipboard_changed(&self) {
@@ -580,6 +600,30 @@ impl WinCoordinator {
         };
         if is_conn && clip_sync {
             self.push_clipboard_if_changed();
+        }
+    }
+
+    fn post_apply_remote_clipboard(&self) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let hwnd = self.clipboard.owner_hwnd_raw();
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_APPLY_CLIPBOARD, 0, 0);
+            }
+        }
+    }
+
+    fn post_sync_local_clipboard(&self) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let hwnd = self.clipboard.owner_hwnd_raw();
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_SYNC_LOCAL_CLIPBOARD, 0, 0);
+            }
         }
     }
 
@@ -1158,7 +1202,7 @@ impl WinCoordinator {
     }
 
     fn handle_local_screenshot_copied(&self, png_data: Vec<u8>) {
-        self.clipboard.apply_remote_image_png(&png_data);
+        self.clipboard.write_local_image_png_on_gui_thread(&png_data);
         let (is_conn, clip_sync) = {
             let st = self.inner.lock().unwrap();
             (
@@ -1177,7 +1221,7 @@ impl WinCoordinator {
     }
 
     fn handle_local_color_copied(&self, hex: String) {
-        self.clipboard.apply_remote_text(&hex);
+        self.clipboard.write_local_text_on_gui_thread(&hex);
         let (is_conn, clip_sync) = {
             let st = self.inner.lock().unwrap();
             (
@@ -1195,7 +1239,7 @@ impl WinCoordinator {
     }
 
     fn handle_local_screenshot_shared(&self, png_data: Vec<u8>) {
-        self.clipboard.apply_remote_image_png(&png_data);
+        self.clipboard.write_local_image_png_on_gui_thread(&png_data);
         let peer_name = {
             let st = self.inner.lock().unwrap();
             match &st.session_state {
@@ -1430,7 +1474,7 @@ impl WinCoordinator {
             }
             KvmRole::Idle => {}
         }
-        self.push_clipboard_if_changed();
+        self.post_sync_local_clipboard();
         self.notify_ui();
     }
 
@@ -1551,7 +1595,7 @@ impl WinCoordinator {
         }
         if connected_flag {
             self.capture.set_connected(true);
-            self.clipboard.mark_current_handled();
+            self.clipboard.reset_dedup_and_mark_handled();
         }
         if let Some(reason) = reset_reason {
             self.reset_kvm_and_transfers(&reason);
@@ -1598,6 +1642,9 @@ impl WinCoordinator {
                     st.edge_towards_peer = return_edge;
                     st.kvm_role = KvmRole::ControlledByPeer(name);
                 }
+                if self.clipboard.has_pending_remote_write() {
+                    self.post_apply_remote_clipboard();
+                }
                 self.notify_ui();
             }
             WireMessage::EnterRemoteMulti {
@@ -1617,6 +1664,9 @@ impl WinCoordinator {
                     let name = st.connected_peer_name.clone();
                     st.edge_towards_peer = return_edge;
                     st.kvm_role = KvmRole::ControlledByPeer(name);
+                }
+                if self.clipboard.has_pending_remote_write() {
+                    self.post_apply_remote_clipboard();
                 }
                 self.notify_ui();
             }
@@ -1828,7 +1878,7 @@ impl WinCoordinator {
             return_edge,
             normalized_pos: normalized_offset,
         });
-        self.push_clipboard_if_changed();
+        self.post_sync_local_clipboard();
         self.notify_ui();
     }
 
@@ -1840,7 +1890,7 @@ impl WinCoordinator {
         self.network.send(WireMessage::LeaveRemote {
             normalized_pos: normalized_offset,
         });
-        self.push_clipboard_if_changed();
+        self.post_sync_local_clipboard();
         self.notify_ui();
     }
 
@@ -1859,7 +1909,7 @@ impl WinCoordinator {
             exit_edge,
             normalized_pos: normalized_offset,
         });
-        self.push_clipboard_if_changed();
+        self.post_sync_local_clipboard();
         self.notify_ui();
     }
 
@@ -1991,6 +2041,7 @@ impl WinCoordinator {
         self.update_edge_drop_anchor(None);
         self.post_force_hide_edge_overlay();
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        self.clipboard.clear_pending_and_reset_dedup();
         self.transfer.cancel_all_active(reason);
     }
 

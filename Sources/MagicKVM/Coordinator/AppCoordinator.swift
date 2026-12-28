@@ -1407,6 +1407,9 @@ extension AppCoordinator: NetworkManagerDelegate {
                     for droppedID in droppedIDs {
                         self.fileTransferEngine.cancelTransfers(forPeer: droppedID, reason: "对端设备已断开连接")
                     }
+                    if !newlyConnected.isEmpty {
+                        self.clipboardBridge.resetDeduplicator()
+                    }
                     var nextGrid = self.layoutGrid
                     var gridChanged = false
                     for peer in peers {
@@ -1482,7 +1485,7 @@ extension AppCoordinator: NetworkManagerDelegate {
                 self.sessionState = state
                 switch state {
                 case .connected:
-                    self.clipboardBridge.markCurrentAsHandled()
+                    self.clipboardBridge.resetDeduplicatorAndMarkHandled()
                     self.lastStatusNotice = nil
 
                 case .idle:
@@ -1673,7 +1676,7 @@ extension AppCoordinator: NetworkManagerDelegate {
         case .clipboardText(let text):
             if isClipboardSyncEnabled {
                 DiagnosticLogger.shared.recordClipboardSync(bytes: text.utf8.count)
-                DiagnosticLogger.shared.info("clipboard", "收到远端剪贴板文本: bytes=\(text.utf8.count)")
+                DiagnosticLogger.shared.info("clipboard", "收到远端剪贴板文本: from=\(senderName) bytes=\(text.utf8.count)")
                 if clipboardBridge.applyRemoteText(text), connectedPeers.count > 1 {
                     networkManager.broadcast(.clipboardText(text), excludingPeerID: peerID)
                 }
@@ -1682,7 +1685,7 @@ extension AppCoordinator: NetworkManagerDelegate {
         case .clipboardImagePNG(let pngData):
             if isClipboardSyncEnabled {
                 DiagnosticLogger.shared.recordClipboardSync(bytes: pngData.count)
-                DiagnosticLogger.shared.info("clipboard", "收到远端剪贴板图片: bytes=\(pngData.count)")
+                DiagnosticLogger.shared.info("clipboard", "收到远端剪贴板图片: from=\(senderName) bytes=\(pngData.count)")
                 if clipboardBridge.applyRemoteImagePNG(pngData), connectedPeers.count > 1 {
                     networkManager.broadcast(.clipboardImagePNG(pngData), excludingPeerID: peerID)
                 }

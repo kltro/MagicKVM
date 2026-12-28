@@ -5,17 +5,23 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    GetOpenClipboardWindow, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
 
-use crate::clipboard_dedup::ClipboardDeduplicator;
+use crate::clipboard_dedup::{ClipboardDeduplicator, PendingRemoteSlot};
 
 pub const MAX_INLINE_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
@@ -25,10 +31,77 @@ pub enum ClipboardPayload {
     Text(String),
 }
 
+pub enum PreparedClipboardWrite {
+    Text {
+        utf16: Vec<u16>,
+        digest: [u8; 32],
+        byte_len: usize,
+        previously_failed: bool,
+    },
+    ImagePNG {
+        png_data: Vec<u8>,
+        dib_bytes: Option<Vec<u8>>,
+        digest: [u8; 32],
+        previously_failed: bool,
+    },
+    Files {
+        wide_paths: Vec<u16>,
+        count: usize,
+        previously_failed: bool,
+    },
+}
+
+impl PreparedClipboardWrite {
+    fn digest(&self) -> Option<[u8; 32]> {
+        match self {
+            PreparedClipboardWrite::Text { digest, .. } => Some(*digest),
+            PreparedClipboardWrite::ImagePNG { digest, .. } => Some(*digest),
+            PreparedClipboardWrite::Files { .. } => None,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            PreparedClipboardWrite::Text { .. } => "文本",
+            PreparedClipboardWrite::ImagePNG { .. } => "图片",
+            PreparedClipboardWrite::Files { .. } => "文件",
+        }
+    }
+
+    fn previously_failed(&self) -> bool {
+        match self {
+            PreparedClipboardWrite::Text { previously_failed, .. }
+            | PreparedClipboardWrite::ImagePNG { previously_failed, .. }
+            | PreparedClipboardWrite::Files { previously_failed, .. } => *previously_failed,
+        }
+    }
+
+    fn mark_failed(&mut self) {
+        match self {
+            PreparedClipboardWrite::Text { previously_failed, .. }
+            | PreparedClipboardWrite::ImagePNG { previously_failed, .. }
+            | PreparedClipboardWrite::Files { previously_failed, .. } => {
+                *previously_failed = true;
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            PreparedClipboardWrite::Text { byte_len, .. } => format!("bytes={byte_len}"),
+            PreparedClipboardWrite::ImagePNG { png_data, .. } => {
+                format!("bytes={}", png_data.len())
+            }
+            PreparedClipboardWrite::Files { count, .. } => format!("count={count}"),
+        }
+    }
+}
+
 pub struct ClipboardBridge {
     last_seq: Mutex<u32>,
     owner_hwnd: AtomicIsize,
     dedup: Mutex<ClipboardDeduplicator>,
+    pending_remote: Mutex<PendingRemoteSlot<PreparedClipboardWrite>>,
 }
 
 impl ClipboardBridge {
@@ -38,6 +111,7 @@ impl ClipboardBridge {
             last_seq: Mutex::new(seq),
             owner_hwnd: AtomicIsize::new(0),
             dedup: Mutex::new(ClipboardDeduplicator::new()),
+            pending_remote: Mutex::new(PendingRemoteSlot::new()),
         }
     }
 
@@ -46,7 +120,7 @@ impl ClipboardBridge {
         self.owner_hwnd.store(hwnd as isize, Ordering::SeqCst);
     }
 
-    fn owner_hwnd(&self) -> HWND {
+    pub fn owner_hwnd_raw(&self) -> HWND {
         self.owner_hwnd.load(Ordering::SeqCst) as HWND
     }
 
@@ -55,7 +129,79 @@ impl ClipboardBridge {
         *self.last_seq.lock().unwrap() = seq;
     }
 
+    pub fn reset_dedup_and_mark_handled(&self) {
+        self.dedup.lock().unwrap().reset();
+        self.mark_current_handled();
+    }
+
+    pub fn clear_pending_and_reset_dedup(&self) {
+        self.pending_remote.lock().unwrap().clear();
+        self.dedup.lock().unwrap().reset();
+    }
+
+    pub fn has_pending_remote_write(&self) -> bool {
+        self.pending_remote.lock().unwrap().has_pending()
+    }
+
+    pub fn set_pending_remote_write(&self, prepared: PreparedClipboardWrite) {
+        self.pending_remote.lock().unwrap().set(prepared);
+    }
+
+    /// 在后台线程完成文本 UTF-16、图片 DIB 转码与 SHA-256 摘要计算，不碰 Win32 剪贴板 API
+    pub fn prepare_remote_write(payload: ClipboardPayload) -> Option<PreparedClipboardWrite> {
+        match payload {
+            ClipboardPayload::Text(text) => {
+                if text.is_empty() {
+                    return None;
+                }
+                let digest = ClipboardDeduplicator::digest_for_text(&text);
+                let byte_len = text.len();
+                let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                Some(PreparedClipboardWrite::Text {
+                    utf16,
+                    digest,
+                    byte_len,
+                    previously_failed: false,
+                })
+            }
+            ClipboardPayload::ImagePNG(png_data) => {
+                if png_data.is_empty() || png_data.len() > MAX_INLINE_IMAGE_BYTES {
+                    return None;
+                }
+                let digest = ClipboardDeduplicator::digest_for_png_bytes(&png_data);
+                let dib_bytes = png_to_dib_v3(&png_data);
+                Some(PreparedClipboardWrite::ImagePNG {
+                    png_data,
+                    dib_bytes,
+                    digest,
+                    previously_failed: false,
+                })
+            }
+            ClipboardPayload::Files(paths) => {
+                if paths.is_empty() {
+                    return None;
+                }
+                let mut wide_paths: Vec<u16> = Vec::new();
+                for p in &paths {
+                    wide_paths.extend(p.as_os_str().encode_wide());
+                    wide_paths.push(0);
+                }
+                wide_paths.push(0); // 双零结尾
+                Some(PreparedClipboardWrite::Files {
+                    wide_paths,
+                    count: paths.len(),
+                    previously_failed: false,
+                })
+            }
+        }
+    }
+
+    /// 必须在创建 `owner_hwnd` 的 GUI 线程调用：读取并同步本机剪贴板变更
     pub fn read_changes_if_needed(&self) -> Option<ClipboardPayload> {
+        let hwnd = self.owner_hwnd_raw();
+        if hwnd.is_null() {
+            return None;
+        }
         let seq = unsafe { GetClipboardSequenceNumber() };
         {
             let last = self.last_seq.lock().unwrap();
@@ -65,10 +211,11 @@ impl ClipboardBridge {
         }
 
         let payload = unsafe {
-            if !open_clipboard_with_retry(self.owner_hwnd()) {
+            if !open_clipboard_with_retry(hwnd) {
+                let diag = describe_clipboard_open_failure();
                 crate::diagnostics::warn(
                     "clipboard",
-                    "读取剪贴板失败：OpenClipboard 被其他程序占用，保留序列号待下次重试",
+                    &format!("读取剪贴板失败（保留序列号待下次同步）: {diag}"),
                 );
                 return None;
             }
@@ -78,35 +225,35 @@ impl ClipboardBridge {
         };
 
         *self.last_seq.lock().unwrap() = seq;
+        // 本机剪贴板已产生最新系统状态，作废更早失败的待补写远端载荷，防止陈旧内容覆盖本机新复制
+        self.pending_remote.lock().unwrap().clear();
 
         match payload {
             Some(ClipboardPayload::Text(ref t)) => {
-                if !self.dedup.lock().unwrap().mark_sent_text(t) {
+                if !self.dedup.lock().unwrap().should_send_local_text(t) {
                     return None;
                 }
             }
             Some(ClipboardPayload::ImagePNG(ref png)) => {
-                if !self.dedup.lock().unwrap().mark_sent_png(png) {
+                if !self.dedup.lock().unwrap().should_send_local_png(png) {
                     return None;
                 }
             }
-            Some(ClipboardPayload::Files(_)) => {
+            Some(ClipboardPayload::Files(_)) | None => {
                 self.dedup.lock().unwrap().reset();
             }
-            _ => {}
         }
         payload
     }
 
-    /// 强制读取当前剪贴板并同步序列号（供“立即同步剪贴板”按钮使用）
+    /// 强制读取当前剪贴板并同步序列号（供“立即同步剪贴板”按钮使用，在 GUI 线程执行）
     pub fn read_current_forced(&self) -> Option<ClipboardPayload> {
+        let hwnd = self.owner_hwnd_raw();
         let seq = unsafe { GetClipboardSequenceNumber() };
         let payload = unsafe {
-            if !open_clipboard_with_retry(self.owner_hwnd()) {
-                crate::diagnostics::warn(
-                    "clipboard",
-                    "强制同步剪贴板失败：OpenClipboard 被其他程序占用",
-                );
+            if !open_clipboard_with_retry(hwnd) {
+                let diag = describe_clipboard_open_failure();
+                crate::diagnostics::warn("clipboard", &format!("强制同步剪贴板失败: {diag}"));
                 return None;
             }
             let result = read_clipboard_locked();
@@ -114,142 +261,201 @@ impl ClipboardBridge {
             result
         };
         *self.last_seq.lock().unwrap() = seq;
+        self.pending_remote.lock().unwrap().clear();
         match payload {
             Some(ClipboardPayload::Text(ref t)) => self.dedup.lock().unwrap().force_mark_text(t),
             Some(ClipboardPayload::ImagePNG(ref png)) => self.dedup.lock().unwrap().force_mark_png(png),
-            Some(ClipboardPayload::Files(_)) => self.dedup.lock().unwrap().reset(),
-            _ => {}
+            Some(ClipboardPayload::Files(_)) | None => self.dedup.lock().unwrap().reset(),
         }
         payload
     }
 
-    pub fn apply_remote_text(&self, text: &str) {
-        if !self.dedup.lock().unwrap().should_accept_and_mark_text(text) {
-            self.mark_current_handled();
-            return;
+    /// 必须在创建 `owner_hwnd` 的 GUI 线程调用：将待写入槽中的远端剪贴板写入 Windows 剪贴板。
+    /// 严格在 `OpenClipboard`/`EmptyClipboard`/`SetClipboardData`/`CloseClipboard` 全流程成功后再提交去重与序列号；
+    /// 失败时绝不污染去重器，并保留载荷等待系统解锁或鼠标再次切入时自动补写。
+    pub fn flush_pending_remote_write_on_gui_thread(&self) -> bool {
+        let hwnd = self.owner_hwnd_raw();
+        if hwnd.is_null() {
+            return false;
         }
-        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let byte_len = utf16.len() * 2;
-        let opened = unsafe {
-            if !open_clipboard_with_retry(self.owner_hwnd()) {
-                crate::diagnostics::warn(
-                    "clipboard",
-                    "写入远端文本剪贴板失败：OpenClipboard 被其他程序占用",
-                );
-                false
-            } else {
-                let _ = EmptyClipboard();
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-                if !hmem.is_null() {
-                    let ptr = GlobalLock(hmem) as *mut u16;
-                    if !ptr.is_null() {
-                        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
-                        let _ = GlobalUnlock(hmem);
-                        if SetClipboardData(CF_UNICODETEXT as u32, hmem as _).is_null() {
-                            let _ = GlobalFree(hmem);
-                        }
-                    } else {
-                        let _ = GlobalFree(hmem);
-                    }
+        let Some((gen, mut item)) = self.pending_remote.lock().unwrap().take() else {
+            return false;
+        };
+
+        if let Some(digest) = item.digest() {
+            let current_seq = unsafe { GetClipboardSequenceNumber() };
+            let seq_unchanged = current_seq == *self.last_seq.lock().unwrap();
+            if seq_unchanged && self.dedup.lock().unwrap().matches_digest(digest) {
+                self.mark_current_handled();
+                return true;
+            }
+        }
+
+        let write_res = unsafe { write_prepared_clipboard_locked(hwnd, &item) };
+        match write_res {
+            Ok(()) => {
+                match item.digest() {
+                    Some(digest) => self.dedup.lock().unwrap().commit_remote_digest(digest),
+                    None => self.dedup.lock().unwrap().reset(),
                 }
-                let _ = CloseClipboard();
+                self.mark_current_handled();
+                if item.previously_failed() {
+                    crate::diagnostics::info(
+                        "clipboard",
+                        &format!(
+                            "待写入远端{}剪贴板补写成功: {}",
+                            item.label(),
+                            item.summary()
+                        ),
+                    );
+                }
                 true
             }
-        };
-        if opened {
-            self.mark_current_handled();
+            Err(reason) => {
+                crate::diagnostics::warn(
+                    "clipboard",
+                    &format!(
+                        "写入远端{}剪贴板失败（已保留待重试）: {}, {reason}",
+                        item.label(),
+                        item.summary()
+                    ),
+                );
+                item.mark_failed();
+                self.pending_remote
+                    .lock()
+                    .unwrap()
+                    .restore_if_current(gen, item);
+                false
+            }
         }
     }
 
-    pub fn apply_remote_image_png(&self, png_data: &[u8]) {
-        if png_data.len() > MAX_INLINE_IMAGE_BYTES {
+    /// 在 GUI 线程写入本机生成的文本（如点击复制本机 IP 或截图取色），写入成功才提交摘要，不自动回传对端
+    pub fn write_local_text_on_gui_thread(&self, text: &str) {
+        if text.is_empty() {
             return;
         }
-        if !self.dedup.lock().unwrap().should_accept_and_mark_png(png_data) {
-            self.mark_current_handled();
-            return;
-        }
-        let dib_bytes = png_to_dib_v3(png_data);
-        let png_fmt = register_png_format();
-        let opened = unsafe {
-            if !open_clipboard_with_retry(self.owner_hwnd()) {
-                crate::diagnostics::warn(
-                    "clipboard",
-                    "写入远端图片剪贴板失败：OpenClipboard 被其他程序占用",
-                );
-                false
-            } else {
-                let _ = EmptyClipboard();
-                // 优先注册无损 PNG 格式作为第一顺位，避免聊天/办公软件读取无 DPI 元数据的 CF_DIB 导致放大发虚
-                if png_fmt != 0 {
-                    set_global_bytes(png_fmt, png_data);
-                }
-                if let Some(dib) = dib_bytes {
-                    set_global_bytes(CF_DIB as u32, &dib);
-                }
-                let _ = CloseClipboard();
-                true
-            }
-        };
-        if opened {
-            self.mark_current_handled();
+        if let Some(prepared) = Self::prepare_remote_write(ClipboardPayload::Text(text.to_string())) {
+            self.write_local_prepared_on_gui_thread("文本", prepared);
         }
     }
 
-    pub fn apply_remote_files(&self, paths: &[PathBuf]) {
-        if paths.is_empty() {
+    /// 在 GUI 线程写入本机生成的 PNG 图片（如截图复制/共享），写入成功才提交摘要并更新序列号，避免重复广播
+    pub fn write_local_image_png_on_gui_thread(&self, png_data: &[u8]) {
+        if png_data.is_empty() || png_data.len() > MAX_INLINE_IMAGE_BYTES {
             return;
         }
-        self.dedup.lock().unwrap().reset();
-        let header_size = std::mem::size_of::<DROPFILES>();
-        let mut wide_paths: Vec<u16> = Vec::new();
-        for p in paths {
-            wide_paths.extend(p.as_os_str().encode_wide());
-            wide_paths.push(0);
+        if let Some(prepared) = Self::prepare_remote_write(ClipboardPayload::ImagePNG(png_data.to_vec())) {
+            self.write_local_prepared_on_gui_thread("图片", prepared);
         }
-        wide_paths.push(0); // 双零结尾
+    }
 
-        let total_bytes = header_size + wide_paths.len() * 2;
-        let opened = unsafe {
-            if !open_clipboard_with_retry(self.owner_hwnd()) {
+    fn write_local_prepared_on_gui_thread(&self, label: &str, prepared: PreparedClipboardWrite) {
+        let hwnd = self.owner_hwnd_raw();
+        if hwnd.is_null() {
+            return;
+        }
+        self.pending_remote.lock().unwrap().clear();
+        match unsafe { write_prepared_clipboard_locked(hwnd, &prepared) } {
+            Ok(()) => {
+                if let Some(digest) = prepared.digest() {
+                    self.dedup.lock().unwrap().commit_local_digest(digest);
+                }
+                self.mark_current_handled();
+            }
+            Err(reason) => {
                 crate::diagnostics::warn(
                     "clipboard",
-                    "写入远端文件剪贴板失败：OpenClipboard 被其他程序占用",
+                    &format!("写入本机{label}剪贴板失败: {reason}"),
                 );
+            }
+        }
+    }
+}
+
+unsafe fn write_prepared_clipboard_locked(
+    hwnd: HWND,
+    item: &PreparedClipboardWrite,
+) -> Result<(), String> {
+    if !open_clipboard_with_retry(hwnd) {
+        return Err(describe_clipboard_open_failure());
+    }
+    if EmptyClipboard() == 0 {
+        let err = GetLastError();
+        let _ = CloseClipboard();
+        return Err(format!("EmptyClipboard 失败 err={err}"));
+    }
+
+    let ok = match item {
+        PreparedClipboardWrite::Text { utf16, .. } => {
+            let byte_len = utf16.len() * 2;
+            let slice = std::slice::from_raw_parts(utf16.as_ptr() as *const u8, byte_len);
+            set_global_bytes(CF_UNICODETEXT as u32, slice)
+        }
+        PreparedClipboardWrite::ImagePNG {
+            png_data,
+            dib_bytes,
+            ..
+        } => {
+            let png_fmt = register_png_format();
+            let mut any_ok = false;
+            // 优先注册无损 PNG 格式作为第一顺位，避免聊天/办公软件读取无 DPI 元数据的 CF_DIB 导致放大发虚
+            if png_fmt != 0 && set_global_bytes(png_fmt, png_data) {
+                any_ok = true;
+            }
+            if let Some(ref dib) = dib_bytes {
+                if set_global_bytes(CF_DIB as u32, dib) {
+                    any_ok = true;
+                }
+            }
+            any_ok
+        }
+        PreparedClipboardWrite::Files { wide_paths, .. } => {
+            let header_size = std::mem::size_of::<DROPFILES>();
+            let total_bytes = header_size + wide_paths.len() * 2;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+            if hmem.is_null() {
                 false
             } else {
-                let _ = EmptyClipboard();
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
-                if !hmem.is_null() {
-                    let ptr = GlobalLock(hmem) as *mut u8;
-                    if !ptr.is_null() {
-                        let df = DROPFILES {
-                            pFiles: header_size as u32,
-                            pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-                            fNC: 0,
-                            fWide: 1,
-                        };
-                        std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, ptr, header_size);
-                        std::ptr::copy_nonoverlapping(
-                            wide_paths.as_ptr() as *const u8,
-                            ptr.add(header_size),
-                            wide_paths.len() * 2,
-                        );
-                        let _ = GlobalUnlock(hmem);
-                        if SetClipboardData(CF_HDROP as u32, hmem as _).is_null() {
-                            let _ = GlobalFree(hmem);
-                        }
-                    } else {
+                let ptr = GlobalLock(hmem) as *mut u8;
+                if ptr.is_null() {
+                    let _ = GlobalFree(hmem);
+                    false
+                } else {
+                    let df = DROPFILES {
+                        pFiles: header_size as u32,
+                        pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+                        fNC: 0,
+                        fWide: 1,
+                    };
+                    std::ptr::copy_nonoverlapping(
+                        &df as *const DROPFILES as *const u8,
+                        ptr,
+                        header_size,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        wide_paths.as_ptr() as *const u8,
+                        ptr.add(header_size),
+                        wide_paths.len() * 2,
+                    );
+                    let _ = GlobalUnlock(hmem);
+                    if SetClipboardData(CF_HDROP as u32, hmem as _).is_null() {
                         let _ = GlobalFree(hmem);
+                        false
+                    } else {
+                        true
                     }
                 }
-                let _ = CloseClipboard();
-                true
             }
-        };
-        if opened {
-            self.mark_current_handled();
         }
+    };
+
+    let set_err = if ok { 0 } else { GetLastError() };
+    let _ = CloseClipboard();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("SetClipboardData 失败 err={set_err}"))
     }
 }
 
@@ -265,10 +471,53 @@ unsafe fn open_clipboard_with_retry(hwnd: HWND) -> bool {
     false
 }
 
-unsafe fn set_global_bytes(format: u32, bytes: &[u8]) {
+unsafe fn describe_clipboard_open_failure() -> String {
+    let err = GetLastError();
+    let owner = GetOpenClipboardWindow();
+    if owner.is_null() {
+        return format!("err={err} ownerHwnd=null");
+    }
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(owner, &mut pid);
+
+    let mut cls_buf = [0u16; 128];
+    let cls_len = GetClassNameW(owner, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+    let cls = if cls_len > 0 {
+        String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+    } else {
+        String::from("?")
+    };
+
+    let mut proc_name = String::from("?");
+    if pid != 0 {
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !hproc.is_null() {
+            let mut path_buf = [0u16; 260];
+            let mut len = path_buf.len() as u32;
+            if QueryFullProcessImageNameW(hproc, 0, path_buf.as_mut_ptr(), &mut len) != 0
+                && len > 0
+            {
+                let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                proc_name = full
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&full)
+                    .to_string();
+            }
+            let _ = CloseHandle(hproc);
+        }
+    }
+
+    format!(
+        "err={err} ownerHwnd=0x{:X} pid={pid} proc={proc_name} class={cls}",
+        owner as usize
+    )
+}
+
+unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> bool {
     let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
     if hmem.is_null() {
-        return;
+        return false;
     }
     let ptr = GlobalLock(hmem) as *mut u8;
     if !ptr.is_null() {
@@ -276,9 +525,13 @@ unsafe fn set_global_bytes(format: u32, bytes: &[u8]) {
         let _ = GlobalUnlock(hmem);
         if SetClipboardData(format, hmem as _).is_null() {
             let _ = GlobalFree(hmem);
+            false
+        } else {
+            true
         }
     } else {
         let _ = GlobalFree(hmem);
+        false
     }
 }
 

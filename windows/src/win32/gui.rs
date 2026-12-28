@@ -20,6 +20,9 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{OleInitialize, CF_UNICODETEXT};
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -42,9 +45,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+    WTS_SESSION_UNLOCK,
 };
 
 use crate::canvas_ui::{BrandEmblemMode, PixelCanvas};
@@ -57,8 +61,9 @@ use crate::win32::drop_overlay::EdgeDropOverlay;
 use crate::win32::service::ServiceInstallState;
 use crate::win32::{
     snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_ACTIVATE_INSTANCE,
-    WM_APP_EDGE_DROP_FORCE_HIDE, WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW,
-    WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED, WM_APP_TRIGGER_SNIP,
+    WM_APP_APPLY_CLIPBOARD, WM_APP_EDGE_DROP_FORCE_HIDE, WM_APP_EDGE_DROP_HIDE,
+    WM_APP_EDGE_DROP_SHOW, WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED,
+    WM_APP_SYNC_LOCAL_CLIPBOARD, WM_APP_TRIGGER_SNIP,
 };
 
 const MAIN_WINDOW_CLASS: &str = "MagicKVMStudioConsoleClass";
@@ -477,6 +482,7 @@ pub fn run_gui() {
 
         coord.set_ui_hwnd(hwnd);
         let _ = AddClipboardFormatListener(hwnd);
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         add_tray_icon(hwnd);
         sync_f1_hotkey(hwnd);
 
@@ -543,9 +549,31 @@ unsafe extern "system" fn main_wnd_proc(
         WM_CREATE => 0,
         WM_ERASEBKGND => 1,
         WM_CLIPBOARDUPDATE => {
-            if let Some(cell) = GUI_STATE.get() {
-                if let Some(st) = cell.lock().unwrap().as_ref() {
-                    st.coord.on_local_clipboard_changed();
+            if let Some(coord) = get_coord() {
+                coord.on_local_clipboard_changed();
+            }
+            0
+        }
+        WM_APP_APPLY_CLIPBOARD => {
+            if let Some(coord) = get_coord() {
+                coord.on_apply_remote_clipboard();
+            }
+            0
+        }
+        WM_APP_SYNC_LOCAL_CLIPBOARD => {
+            if let Some(coord) = get_coord() {
+                coord.on_local_clipboard_changed();
+            }
+            0
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event = wparam as u32;
+            if matches!(
+                event,
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+            ) {
+                if let Some(coord) = get_coord() {
+                    coord.on_session_unlocked();
                 }
             }
             0
@@ -1063,6 +1091,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DESTROY => {
             let _ = RemoveClipboardFormatListener(hwnd);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             PostQuitMessage(0);
             0
         }

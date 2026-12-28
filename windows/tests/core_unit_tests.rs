@@ -334,6 +334,52 @@ fn test_clipboard_deduplicator_text_and_reencoded_png() {
     // 强制手动重推仅刷新发送标记，不影响工作流
     dedup.force_mark_png(&png_best);
     assert!(!dedup.should_accept_and_mark_png(&png_fast));
+
+    // 3. 分离校验与提交：写入失败不提交 commit_remote_digest 时，绝对不能污染去重器
+    dedup.reset();
+    let d_fail = ClipboardDeduplicator::digest_for_text("FailedDuringLockScreen");
+    assert!(!dedup.matches_digest(d_fail));
+    // 模拟写入失败未提交 -> 再次检查仍不命中去重，直到成功写入后才 commit_remote_digest
+    assert!(!dedup.matches_digest(d_fail));
+    dedup.commit_remote_digest(d_fail);
+    assert!(dedup.matches_digest(d_fail));
+    assert!(!dedup.should_send_local_text("FailedDuringLockScreen"));
+
+    // 本机显式重复制同一段文本允许重发（仅拦截 Remote 来源回环）
+    assert!(dedup.should_send_local_text("ExplicitMacCopy"));
+    assert!(dedup.should_send_local_text("ExplicitMacCopy"));
+}
+
+#[test]
+fn test_pending_remote_clipboard_slot_generation_guards() {
+    use magic_kvm_core::clipboard_dedup::PendingRemoteSlot;
+
+    let mut slot = PendingRemoteSlot::new();
+    assert!(!slot.has_pending());
+
+    // 1. 写入失败后可安全回滚保留
+    let g1 = slot.set("payload-1");
+    assert!(slot.has_pending());
+    let (taken_g, taken_v) = slot.take().unwrap();
+    assert_eq!(taken_g, g1);
+    assert_eq!(taken_v, "payload-1");
+    assert!(!slot.has_pending());
+    assert!(slot.restore_if_current(taken_g, taken_v));
+    assert!(slot.has_pending());
+
+    // 2. 写入期间又有更新远端内容到达（set 递增代次），旧失败回滚不得覆盖新内容
+    let (old_g, old_v) = slot.take().unwrap();
+    let _g2 = slot.set("payload-2");
+    assert!(!slot.restore_if_current(old_g, old_v));
+    assert_eq!(slot.take().unwrap().1, "payload-2");
+
+    // 3. 期间本机产生了新复制或断线重置（clear 递增代次），旧失败回滚不得复活陈旧载荷
+    let g3 = slot.set("payload-3");
+    let (taken_g3, taken_v3) = slot.take().unwrap();
+    assert_eq!(taken_g3, g3);
+    slot.clear();
+    assert!(!slot.restore_if_current(taken_g3, taken_v3));
+    assert!(!slot.has_pending());
 }
 
 #[test]

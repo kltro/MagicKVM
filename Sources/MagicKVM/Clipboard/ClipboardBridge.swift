@@ -22,6 +22,17 @@ public final class ClipboardBridge {
         lastHandledChangeCount = pasteboard.changeCount
     }
 
+    /// 清除历史去重状态（用于新建连/重连后允许再次同步同一内容）
+    public func resetDeduplicator() {
+        deduplicator.reset()
+    }
+
+    /// 清除历史去重状态并同步当前系统剪贴板序号
+    public func resetDeduplicatorAndMarkHandled() {
+        deduplicator.reset()
+        lastHandledChangeCount = pasteboard.changeCount
+    }
+
     /// 若本机剪贴板相对上次同步发生过变更（或 `force == true` 强制手动同步），
     /// 则将其推送至对端；返回 `true` 表示确实发出了剪贴板内容
     @discardableResult
@@ -50,8 +61,12 @@ public final class ClipboardBridge {
         // 2. 其次识别截图/图片（PNG / TIFF / JPEG / NSImage 转 PNG）
         if let pngData = extractPNGData(from: pasteboard),
            pngData.count <= Self.maxInlineImageBytes {
-            let shouldSend = deduplicator.markSent(imagePNG: pngData) || force
-            if shouldSend {
+            if force {
+                deduplicator.forceMarkLocal(imagePNG: pngData)
+                sendImagePNG(pngData)
+                return true
+            }
+            if deduplicator.shouldSendLocal(imagePNG: pngData) {
                 sendImagePNG(pngData)
                 return true
             }
@@ -60,21 +75,29 @@ public final class ClipboardBridge {
 
         // 3. 最后识别纯文本
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            let shouldSend = deduplicator.markSent(text: text) || force
-            if shouldSend {
+            if force {
+                deduplicator.forceMarkLocal(text: text)
+                sendText(text)
+                return true
+            }
+            if deduplicator.shouldSendLocal(text: text) {
                 sendText(text)
                 return true
             }
             return false
         }
 
+        if !force {
+            deduplicator.reset()
+        }
         return false
     }
 
-    /// 接收对端发来的文本写入本机剪贴板；若与最近摘要重复则跳过并返回 `false`
+    /// 接收对端发来的文本写入本机剪贴板；若本机剪贴板未变且与最近摘要重复则跳过并返回 `false`
     @discardableResult
     public func applyRemoteText(_ text: String) -> Bool {
-        guard deduplicator.shouldAcceptAndMark(text: text) else {
+        let localChanged = (pasteboard.changeCount != lastHandledChangeCount)
+        guard deduplicator.shouldAcceptRemote(text: text, localPasteboardChanged: localChanged) else {
             lastHandledChangeCount = pasteboard.changeCount
             return false
         }
@@ -85,10 +108,11 @@ public final class ClipboardBridge {
     }
 
     /// 接收对端发来的 PNG 图片写入本机剪贴板（保留 Retina 逻辑 DPI 尺寸，防止粘贴发虚或放大）；
-    /// 若与最近摘要重复则跳过并返回 `false`
+    /// 若本机剪贴板未变且与最近摘要重复则跳过并返回 `false`
     @discardableResult
     public func applyRemoteImagePNG(_ pngData: Data, logicalSize: NSSize? = nil) -> Bool {
-        guard deduplicator.shouldAcceptAndMark(imagePNG: pngData) else {
+        let localChanged = (pasteboard.changeCount != lastHandledChangeCount)
+        guard deduplicator.shouldAcceptRemote(imagePNG: pngData, localPasteboardChanged: localChanged) else {
             lastHandledChangeCount = pasteboard.changeCount
             return false
         }

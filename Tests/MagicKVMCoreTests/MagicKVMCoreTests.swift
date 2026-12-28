@@ -843,6 +843,17 @@ final class MagicKVMCoreTests: XCTestCase {
         // 跨类型覆盖：文本 A -> 文件 -> 再次复制文本 A 必须放行
         dedup.markFiles([URL(fileURLWithPath: "/tmp/demo.txt")])
         XCTAssertTrue(dedup.markSent(text: "Text-A"))
+
+        // 本机显式重复制同一段文本：仅远端刚写入后的回环被拦，本机再次复制同文本必须允许重发
+        dedup.reset()
+        XCTAssertTrue(dedup.shouldAcceptRemote(text: "EchoLockText", localPasteboardChanged: false))
+        XCTAssertFalse(dedup.shouldSendLocal(text: "EchoLockText"))
+        XCTAssertTrue(dedup.shouldSendLocal(text: "RepeatLocalText"))
+        XCTAssertTrue(dedup.shouldSendLocal(text: "RepeatLocalText"))
+
+        // 本机剪贴板已被外部改动（changeCount 变化）时，即使文本与之前同步过的摘要相同也必须允许远端写入
+        XCTAssertFalse(dedup.shouldAcceptRemote(text: "RepeatLocalText", localPasteboardChanged: false))
+        XCTAssertTrue(dedup.shouldAcceptRemote(text: "RepeatLocalText", localPasteboardChanged: true))
     }
 
     func testAdjustedTextFontSizeBoundsAndSteps() {
