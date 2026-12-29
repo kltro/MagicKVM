@@ -11,7 +11,8 @@ public protocol InputInjectorDelegate: AnyObject {
         isMultiProtocol: Bool,
         normalizedOffset: Double,
         previousCursorPoint: CGPoint,
-        parkedHidePoint: CGPoint
+        parkedHidePoint: CGPoint,
+        sessionGeneration: UInt64
     )
     func inputInjectorDidObserveRemoteCopyActivity(isCopyShortcut: Bool)
     func inputInjectorDidTriggerScreenshot()
@@ -25,7 +26,8 @@ public protocol InputInjectorDelegate: AnyObject {
         isMultiProtocol: Bool,
         normalizedOffset: Double,
         previousCursorPoint: CGPoint,
-        parkedHidePoint: CGPoint
+        parkedHidePoint: CGPoint,
+        sessionGeneration: UInt64
     )
 }
 
@@ -37,8 +39,8 @@ public final class InputInjector: @unchecked Sendable {
     public static let injectedEventMagic: Int64 = 0x4D4B564D // 'MKVM'
 
     @MainActor public weak var delegate: InputInjectorDelegate?
-    /// 会话被对端结束（如主机收到 leaveRemote/断线切回）时在队列完成光标收纳后的回调
-    public var onDidEndSessionParkCursor: (@Sendable (CGPoint, CGPoint) -> Void)?
+    /// 会话被对端结束（如主机收到 leaveRemote/断线切回）时在队列完成光标收纳后的回调（含会话代次）
+    public var onDidEndSessionParkCursor: (@Sendable (CGPoint, CGPoint, UInt64) -> Void)?
 
     private let stateLock = NSLock()
     private var _remotePlatform: PeerPlatform = .macos
@@ -46,6 +48,7 @@ public final class InputInjector: @unchecked Sendable {
     private var _isF1ScreenshotEnabled: Bool = false
     private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _isReceivingRemoteControl: Bool = false
+    private var _sessionGeneration: UInt64 = 0
     private var _isScreenshotOverlayActive: Bool = false
     private var _isDragRelayReceiving: Bool = false
     private var _isSeamlessDragRelayEnabled: Bool = true
@@ -106,6 +109,10 @@ public final class InputInjector: @unchecked Sendable {
         stateLock.withLock { _isReceivingRemoteControl }
     }
 
+    public func isCurrentInactiveSession(generation: UInt64) -> Bool {
+        stateLock.withLock { !_isReceivingRemoteControl && _sessionGeneration == generation }
+    }
+
     // 独立注入串行队列（完全脱离 UI 主线程）
     private let queue = DispatchQueue(label: "com.magickvm.hid.injector", qos: .userInteractive)
     private var pendingRemoteCopyKey: Bool = false
@@ -141,6 +148,7 @@ public final class InputInjector: @unchecked Sendable {
     private var didInspectRemoteDragOnce: Bool = false
     private var lastRemoteDragInspectPoint: CGPoint = .zero
     private var lastFallbackEdgeNotifyPoint: CGPoint = CGPoint(x: -10000, y: -10000)
+    private var lastInjectErrorWarnNs: UInt64 = 0
 
     private let displayGeometry: DisplayGeometry
     private let eventSource: CGEventSource?
@@ -172,12 +180,17 @@ public final class InputInjector: @unchecked Sendable {
                 inset: 6.0
             )
         )
-        stateLock.withLock {
+        let gen = stateLock.withLock { () -> UInt64 in
             _isReceivingRemoteControl = true
+            _sessionGeneration &+= 1
             _latestCursorPoint = entryStart
+            return _sessionGeneration
         }
 
         queue.async { [self] in
+            guard self.stateLock.withLock({ self._isReceivingRemoteControl && self._sessionGeneration == gen }) else {
+                return
+            }
             self.dragStartPoint = nil
             self.didNotifyRemoteDragActive = false
             self.didInspectRemoteDragOnce = false
@@ -189,10 +202,6 @@ public final class InputInjector: @unchecked Sendable {
             self.returnEdge = returnEdge
             self.exitEdgesMask = (exitEdgesMask ?? returnEdge.bitMask) | returnEdge.bitMask
             self.isMultiProtocol = isMultiProtocol
-            DiagnosticLogger.shared.info(
-                "hid.inject",
-                "进入从机受控会话: returnEdge=\(returnEdge.rawValue) mask=\(self.exitEdgesMask) multi=\(isMultiProtocol)"
-            )
             let bounds = self.displayGeometry.edgeBounds(for: returnEdge)
             let startPoint = ScreenGeometry.entryPoint(
                 on: returnEdge,
@@ -203,9 +212,10 @@ public final class InputInjector: @unchecked Sendable {
             self.cursorPoint = self.displayGeometry.clampToActiveDisplays(startPoint)
 
             DisplayGeometry.configureZeroEventSuppression(extraSource: self.eventSource)
-            MacCursorController.show()
-            CGWarpMouseCursorPosition(self.cursorPoint)
+            let showResult = MacCursorController.show()
+            let warpErr = CGWarpMouseCursorPosition(self.cursorPoint)
 
+            var evCreated = false
             if let moveEvent = CGEvent(
                 mouseEventSource: self.eventSource,
                 mouseType: .mouseMoved,
@@ -215,11 +225,27 @@ public final class InputInjector: @unchecked Sendable {
                 moveEvent.setDoubleValueField(.mouseEventDeltaX, value: 0)
                 moveEvent.setDoubleValueField(.mouseEventDeltaY, value: 0)
                 self.post(moveEvent)
+                evCreated = true
+            }
+
+            let vis = MacCursorController.isSystemCursorVisible()
+            let asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+            let postAccess = CGPreflightPostEventAccess()
+            DiagnosticLogger.shared.info(
+                "hid.inject",
+                "进入从机受控会话: returnEdge=\(returnEdge.rawValue) mask=\(self.exitEdgesMask) multi=\(isMultiProtocol) vis=\(vis.map(String.init) ?? "nil")"
+            )
+            if warpErr != .success || !evCreated || asleep || !postAccess || showResult.hadAPIError || showResult.recoveryCalls > 0 || vis == false {
+                DiagnosticLogger.shared.warn(
+                    "hid.inject",
+                    "从机进入受控状态异常: warpErr=\(warpErr.rawValue) evOk=\(evCreated) asleep=\(asleep) postAccess=\(postAccess) vis=\(vis.map(String.init) ?? "nil") showRecovery=\(showResult.recoveryCalls)"
+                )
             }
         }
 
         DispatchQueue.main.async {
             NSCursor.setHiddenUntilMouseMoves(false)
+            NSCursor.arrow.set()
         }
     }
 
@@ -229,12 +255,12 @@ public final class InputInjector: @unchecked Sendable {
             pendingDY = 0
             isMoveScheduled = false
         }
-        let wasReceiving = stateLock.withLock { () -> Bool in
+        let (wasReceiving, endGen) = stateLock.withLock { () -> (Bool, UInt64) in
             let prev = _isReceivingRemoteControl
             _isReceivingRemoteControl = false
             _isDragRelayReceiving = false
             _remoteDragHasFiles = false
-            return prev
+            return (prev, _sessionGeneration)
         }
         let parkCb = onDidEndSessionParkCursor
         queue.async { [self] in
@@ -251,6 +277,9 @@ public final class InputInjector: @unchecked Sendable {
                 }
             }
             guard parkCursor && wasReceiving else { return }
+            guard self.stateLock.withLock({ !self._isReceivingRemoteControl && self._sessionGeneration == endGen }) else {
+                return
+            }
             DiagnosticLogger.shared.info("hid.inject", "结束从机受控会话")
             let prevPoint = self.cursorPoint
             let hidePoint = ScreenGeometry.safeSlaveHidePoint(
@@ -260,8 +289,8 @@ public final class InputInjector: @unchecked Sendable {
             self.cursorPoint = hidePoint
             MacCursorController.hide()
             DisplayGeometry.configureZeroEventSuppression(extraSource: self.eventSource)
-            CGWarpMouseCursorPosition(hidePoint)
-            parkCb?(prevPoint, hidePoint)
+            _ = CGWarpMouseCursorPosition(hidePoint)
+            parkCb?(prevPoint, hidePoint, endGen)
         }
     }
 
@@ -386,8 +415,9 @@ public final class InputInjector: @unchecked Sendable {
             }
             if let crossed = hitEdge {
                 let multiFlag = self.isMultiProtocol
-                stateLock.withLock {
+                let exitGen = stateLock.withLock { () -> UInt64 in
                     _isReceivingRemoteControl = false
+                    return _sessionGeneration
                 }
                 moveLock.withLock {
                     pendingDX = 0
@@ -403,7 +433,7 @@ public final class InputInjector: @unchecked Sendable {
                 cursorPoint = hidePoint
                 MacCursorController.hide()
                 DisplayGeometry.configureZeroEventSuppression(extraSource: eventSource)
-                CGWarpMouseCursorPosition(hidePoint)
+                _ = CGWarpMouseCursorPosition(hidePoint)
 
                 let normVal = hitNormalized
                 DispatchQueue.main.async { [weak self] in
@@ -415,7 +445,8 @@ public final class InputInjector: @unchecked Sendable {
                             isMultiProtocol: multiFlag,
                             normalizedOffset: normVal,
                             previousCursorPoint: prevPoint,
-                            parkedHidePoint: hidePoint
+                            parkedHidePoint: hidePoint,
+                            sessionGeneration: exitGen
                         )
                     }
                 }
@@ -446,9 +477,10 @@ public final class InputInjector: @unchecked Sendable {
                 if let crossed = hitRelayEdge {
                     let multiFlag = self.isMultiProtocol
                     postDragCancelEscapeAndLeftUpOnQueue(at: cursorPoint)
-                    stateLock.withLock {
+                    let exitGen = stateLock.withLock { () -> UInt64 in
                         _isReceivingRemoteControl = false
                         _remoteDragHasFiles = false
+                        return _sessionGeneration
                     }
                     moveLock.withLock {
                         pendingDX = 0
@@ -465,7 +497,7 @@ public final class InputInjector: @unchecked Sendable {
                     cursorPoint = hidePoint
                     MacCursorController.hide()
                     DisplayGeometry.configureZeroEventSuppression(extraSource: eventSource)
-                    CGWarpMouseCursorPosition(hidePoint)
+                    _ = CGWarpMouseCursorPosition(hidePoint)
 
                     let normVal = hitNorm
                     DispatchQueue.main.async { [weak self] in
@@ -477,7 +509,8 @@ public final class InputInjector: @unchecked Sendable {
                                 isMultiProtocol: multiFlag,
                                 normalizedOffset: normVal,
                                 previousCursorPoint: prevPoint,
-                                parkedHidePoint: hidePoint
+                                parkedHidePoint: hidePoint,
+                                sessionGeneration: exitGen
                             )
                         }
                     }
@@ -495,7 +528,7 @@ public final class InputInjector: @unchecked Sendable {
         let startNs: UInt64 = diagEnabled ? DispatchTime.now().uptimeNanoseconds : 0
 
         // 先同步移动 macOS 硬件光标层，再投递带增量的事件保证光标实体可见且顺滑
-        CGWarpMouseCursorPosition(cursorPoint)
+        let warpErr = CGWarpMouseCursorPosition(cursorPoint)
 
         let eventType: CGEventType
         let cgButton: CGMouseButton
@@ -516,6 +549,7 @@ public final class InputInjector: @unchecked Sendable {
             cgButton = .left
         }
 
+        var evCreated = false
         if let ev = CGEvent(
             mouseEventSource: eventSource,
             mouseType: eventType,
@@ -529,6 +563,18 @@ public final class InputInjector: @unchecked Sendable {
                 ev.setIntegerValueField(.mouseEventClickState, value: 1)
             }
             post(ev)
+            evCreated = true
+        }
+
+        if warpErr != .success || !evCreated {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs &- lastInjectErrorWarnNs >= 2_000_000_000 {
+                lastInjectErrorWarnNs = nowNs
+                DiagnosticLogger.shared.warn(
+                    "hid.inject",
+                    "从机鼠标注入失败: warpErr=\(warpErr.rawValue) evOk=\(evCreated) pos=(\(Int(cursorPoint.x)),\(Int(cursorPoint.y)))"
+                )
+            }
         }
 
         if dragRelayActive {
@@ -555,7 +601,7 @@ public final class InputInjector: @unchecked Sendable {
             }
         }
 
-        if diagEnabled {
+        if diagEnabled && evCreated && warpErr == .success {
             let elapsedUs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1000
             DiagnosticLogger.shared.recordHIDInject(durationUs: elapsedUs)
         }

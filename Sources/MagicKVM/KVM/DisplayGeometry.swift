@@ -28,6 +28,8 @@ public final class DisplayGeometry: @unchecked Sendable {
     }
 
     private var screenObserver: NSObjectProtocol?
+    private var screensWakeObserver: NSObjectProtocol?
+    private var systemWakeObserver: NSObjectProtocol?
 
     public init() {
         refresh()
@@ -38,11 +40,33 @@ public final class DisplayGeometry: @unchecked Sendable {
         ) { [weak self] _ in
             self?.refresh()
         }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        screensWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+        systemWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
     }
 
     deinit {
         if let observer = screenObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let observer = screensWakeObserver {
+            wsCenter.removeObserver(observer)
+        }
+        if let observer = systemWakeObserver {
+            wsCenter.removeObserver(observer)
         }
     }
 

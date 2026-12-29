@@ -11,9 +11,11 @@ import MagicKVMCore
 enum MacCursorController {
     private typealias CGSDefaultConnectionFn = @convention(c) () -> Int32
     private typealias CGSSetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFBoolean) -> CGError
+    private typealias CGCursorIsVisibleFn = @convention(c) () -> boolean_t
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var isHidden: Bool = false
+    nonisolated(unsafe) private static var visibilityState = CursorVisibilityState()
+    nonisolated(unsafe) private static var backgroundPropertyApplied = false
 
     private static let cgsFunctions: (getConn: CGSDefaultConnectionFn, setProp: CGSSetConnectionPropertyFn)? = {
         guard let handle = dlopen(nil, RTLD_LAZY),
@@ -27,37 +29,92 @@ enum MacCursorController {
         )
     }()
 
-    private static func applyBackgroundPropertyLocked() {
-        guard let fns = cgsFunctions else { return }
+    private static let cursorIsVisibleFn: CGCursorIsVisibleFn? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let sym = dlsym(handle, "CGCursorIsVisible") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGCursorIsVisibleFn.self)
+    }()
+
+    @discardableResult
+    private static func applyBackgroundPropertyLocked() -> Bool {
+        guard let fns = cgsFunctions else {
+            backgroundPropertyApplied = false
+            return false
+        }
         let cid = fns.getConn()
-        _ = fns.setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+        let err = fns.setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+        backgroundPropertyApplied = (err == .success)
+        return backgroundPropertyApplied
+    }
+
+    private static func querySystemCursorVisibleUnlocked() -> Bool? {
+        guard let fn = cursorIsVisibleFn else { return nil }
+        return fn() != 0
+    }
+
+    static var supportsBackgroundCursorControl: Bool {
+        lock.withLock {
+            applyBackgroundPropertyLocked()
+        }
+    }
+
+    static func isSystemCursorVisible() -> Bool? {
+        lock.withLock {
+            querySystemCursorVisibleUnlocked()
+        }
     }
 
     static func prepare() {
         lock.withLock {
-            applyBackgroundPropertyLocked()
+            _ = applyBackgroundPropertyLocked()
         }
     }
 
     static func hide() {
+        _ = hideIf { true }
+    }
+
+    @discardableResult
+    static func hideIf(_ shouldHide: () -> Bool) -> Bool {
         lock.withLock {
-            applyBackgroundPropertyLocked()
-            guard !isHidden else { return }
-            _ = CGDisplayHideCursor(CGMainDisplayID())
+            guard shouldHide() else { return false }
+            _ = applyBackgroundPropertyLocked()
+            var hideErr: CGError = .success
+            let didHide = visibilityState.hide {
+                hideErr = CGDisplayHideCursor(CGMainDisplayID())
+                return hideErr == .success
+            }
+            if !didHide && hideErr != .success {
+                DiagnosticLogger.shared.warn("hid.cursor", "隐藏硬件光标失败: err=\(hideErr.rawValue)")
+            }
             _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            isHidden = true
+            return didHide
         }
     }
 
-    static func show() {
-        lock.withLock {
-            applyBackgroundPropertyLocked()
-            if isHidden {
-                _ = CGDisplayShowCursor(CGMainDisplayID())
-                isHidden = false
-            }
+    @discardableResult
+    static func show() -> CursorVisibilityState.ShowResult {
+        let result = lock.withLock { () -> CursorVisibilityState.ShowResult in
+            _ = applyBackgroundPropertyLocked()
             _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            return visibilityState.show(
+                performShow: {
+                    CGDisplayShowCursor(CGMainDisplayID()) == .success
+                },
+                queryVisible: {
+                    querySystemCursorVisibleUnlocked()
+                }
+            )
         }
+        if result.hadAPIError || result.recoveryCalls > 0 || result.finalVisible == false {
+            DiagnosticLogger.shared.warn(
+                "hid.cursor",
+                "恢复硬件光标状态异常/自愈: calls=\(result.showCalls) recovery=\(result.recoveryCalls) visible=\(result.finalVisible.map(String.init) ?? "nil") apiErr=\(result.hadAPIError)"
+            )
+        }
+        return result
     }
 }
 
@@ -81,6 +138,7 @@ public protocol InputCaptureDelegate: AnyObject {
 private final class HiddenCursorOverlayView: NSView {
     static let invisibleCursor: NSCursor = makeTransparentCursor()
     private var cursorTrackingArea: NSTrackingArea?
+    var isShieldActiveProvider: (() -> Bool)?
 
     private static func makeTransparentCursor() -> NSCursor {
         let size = 16
@@ -133,15 +191,27 @@ private final class HiddenCursorOverlayView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        Self.invisibleCursor.set()
+        if isShieldActiveProvider?() == true {
+            Self.invisibleCursor.set()
+        } else {
+            NSCursor.arrow.set()
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
-        Self.invisibleCursor.set()
+        if isShieldActiveProvider?() == true {
+            Self.invisibleCursor.set()
+        } else {
+            NSCursor.arrow.set()
+        }
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: Self.invisibleCursor)
+        if isShieldActiveProvider?() == true {
+            addCursorRect(bounds, cursor: Self.invisibleCursor)
+        } else {
+            addCursorRect(bounds, cursor: NSCursor.arrow)
+        }
     }
 }
 
@@ -177,6 +247,7 @@ public final class InputCapture: @unchecked Sendable {
                     guard let self else { return }
                     self.setControllingRemote(false)
                     self.setBeingControlledByRemote(false)
+                    self.hideSlaveExitCursorShield()
                     self.resetDragState()
                 }
             }
@@ -288,6 +359,7 @@ public final class InputCapture: @unchecked Sendable {
     private var _pendingDragPoint: CGPoint = .zero
     private var _localDragStartPoint: CGPoint?
     private var _hasSlaveExitShield: Bool = false
+    private var _shieldGeneration: UInt64 = 0
     private var _slaveShieldPoint: CGPoint = .zero
     private var _slaveShieldWarpOrigin: CGPoint = .zero
     private var _expectSlaveShieldWarp: Bool = false
@@ -535,7 +607,10 @@ public final class InputCapture: @unchecked Sendable {
         let shouldCleanParkUI = stateLock.withLock { () -> Bool in
             _isBeingControlledByRemote = active
             if active {
-                _hasSlaveExitShield = false
+                if _hasSlaveExitShield {
+                    _hasSlaveExitShield = false
+                    _shieldGeneration &+= 1
+                }
                 _expectSlaveShieldWarp = false
                 // 若双端几乎同时跨屏，立即原子退出主控标志并清理本机隐藏停靠窗态
                 let wasControlling = _isControllingRemote
@@ -554,12 +629,12 @@ public final class InputCapture: @unchecked Sendable {
                 guard let self else { return }
                 MainActor.assumeIsolated {
                     self.slaveExitShieldPanel?.orderOut(nil)
+                    NSCursor.setHiddenUntilMouseMoves(false)
+                    NSCursor.arrow.set()
                     if shouldCleanParkUI || self.isUIParkedForRemote {
                         self.isUIParkedForRemote = false
-                        NSCursor.setHiddenUntilMouseMoves(false)
-                        NSCursor.arrow.set()
                         self.performOnCaptureRunLoop {
-                            MacCursorController.show()
+                            _ = MacCursorController.show()
                         }
                     }
                 }
@@ -567,78 +642,101 @@ public final class InputCapture: @unchecked Sendable {
         }
     }
 
-    /// 在从机退出被动控制时放置非激活透明光标遮罩（直到本机物理移动/点击才恢复本机光标）
+    /// 在从机退出被动控制时隐藏从机光标（直到本机物理移动/点击才恢复本机光标）
     @MainActor
     public func showSlaveExitCursorShield(from previousPoint: CGPoint, at hidePoint: CGPoint) {
-        let alreadyControllingOrControlled = stateLock.withLock { () -> Bool in
+        let shieldGen: UInt64? = stateLock.withLock {
             guard !_isControllingRemote && !_isBeingControlledByRemote else {
-                return true
+                return nil
             }
             _hasSlaveExitShield = true
+            _shieldGeneration &+= 1
             _slaveShieldPoint = hidePoint
             _slaveShieldWarpOrigin = previousPoint
             _expectSlaveShieldWarp = true
-            return false
+            return _shieldGeneration
         }
-        guard !alreadyControllingOrControlled else { return }
+        guard let shieldGen else { return }
 
-        let size: CGFloat = 24
-        let quartzRect = CGRect(x: hidePoint.x - size * 0.5, y: hidePoint.y - size * 0.5, width: size, height: size)
-        let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
+        let canUseBackgroundHWControl = MacCursorController.supportsBackgroundCursorControl
+        if !canUseBackgroundHWControl {
+            let size: CGFloat = 24
+            let quartzRect = CGRect(x: hidePoint.x - size * 0.5, y: hidePoint.y - size * 0.5, width: size, height: size)
+            let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
 
-        let panel: NSPanel
-        if let existing = slaveExitShieldPanel {
-            panel = existing
-            panel.setFrame(appKitRect, display: true)
+            let panel: NSPanel
+            if let existing = slaveExitShieldPanel {
+                panel = existing
+                panel.setFrame(appKitRect, display: true)
+            } else {
+                let created = NSPanel(
+                    contentRect: appKitRect,
+                    styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered,
+                    defer: false
+                )
+                created.isFloatingPanel = false
+                created.animationBehavior = .none
+                created.isReleasedWhenClosed = false
+                created.isOpaque = false
+                created.backgroundColor = NSColor(white: 0.0, alpha: 0.005)
+                created.hasShadow = false
+                created.level = .screenSaver
+                created.hidesOnDeactivate = false
+                created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+                created.ignoresMouseEvents = false
+                let view = HiddenCursorOverlayView(frame: NSRect(origin: .zero, size: appKitRect.size))
+                view.isShieldActiveProvider = { [weak self] in
+                    guard let self else { return false }
+                    return self.stateLock.withLock {
+                        self._hasSlaveExitShield && !self._isControllingRemote && !self._isBeingControlledByRemote
+                    }
+                }
+                created.contentView = view
+                self.slaveExitShieldPanel = created
+                panel = created
+            }
+
+            // 仅在无法启用 WindowServer 后台隐藏属性时，才使用透明面板隐藏
+            panel.orderFrontRegardless()
+            panel.invalidateCursorRects(for: panel.contentView ?? NSView())
+            HiddenCursorOverlayView.invisibleCursor.set()
         } else {
-            let created = NSPanel(
-                contentRect: appKitRect,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            created.isFloatingPanel = false
-            created.animationBehavior = .none
-            created.isReleasedWhenClosed = false
-            created.isOpaque = false
-            created.backgroundColor = NSColor(white: 0.0, alpha: 0.005)
-            created.hasShadow = false
-            created.level = .screenSaver
-            created.hidesOnDeactivate = false
-            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            created.ignoresMouseEvents = false
-            let view = HiddenCursorOverlayView(frame: NSRect(origin: .zero, size: appKitRect.size))
-            created.contentView = view
-            self.slaveExitShieldPanel = created
-            panel = created
+            slaveExitShieldPanel?.orderOut(nil)
         }
 
-        // 仅置顶而不夺取前台焦点的遮罩：同时在 WindowServer 层隐藏硬件光标，直到用户主动拨动本机鼠标
-        panel.orderFrontRegardless()
-        panel.invalidateCursorRects(for: panel.contentView ?? NSView())
-        HiddenCursorOverlayView.invisibleCursor.set()
         performOnCaptureRunLoop { [weak self] in
-            let stillShielded = self?.stateLock.withLock {
-                self?._hasSlaveExitShield == true && self?._isControllingRemote == false && self?._isBeingControlledByRemote == false
-            } ?? false
-            guard stillShielded else { return }
-            MacCursorController.hide()
+            let didHide = MacCursorController.hideIf { [weak self] in
+                guard let self else { return false }
+                return self.stateLock.withLock {
+                    self._hasSlaveExitShield
+                        && self._shieldGeneration == shieldGen
+                        && !self._isControllingRemote
+                        && !self._isBeingControlledByRemote
+                }
+            }
+            guard didHide else { return }
             DisplayGeometry.configureZeroEventSuppression()
-            CGWarpMouseCursorPosition(hidePoint)
+            _ = CGWarpMouseCursorPosition(hidePoint)
         }
     }
 
     @MainActor
     public func hideSlaveExitCursorShield() {
         let shouldShow = stateLock.withLock { () -> Bool in
+            if _hasSlaveExitShield {
+                _shieldGeneration &+= 1
+            }
             _hasSlaveExitShield = false
             _expectSlaveShieldWarp = false
             return !_isControllingRemote
         }
         slaveExitShieldPanel?.orderOut(nil)
+        NSCursor.setHiddenUntilMouseMoves(false)
+        NSCursor.arrow.set()
         if shouldShow {
             performOnCaptureRunLoop {
-                MacCursorController.show()
+                _ = MacCursorController.show()
             }
         }
     }
@@ -653,6 +751,9 @@ public final class InputCapture: @unchecked Sendable {
                 let warped = _alreadyWarpedOnTap
                 _isControllingRemote = true
                 _alreadyWarpedOnTap = false
+                if _hasSlaveExitShield {
+                    _shieldGeneration &+= 1
+                }
                 _hasSlaveExitShield = false
                 _expectSlaveShieldWarp = false
                 _isDestinationDragRelayWaitingLocalRelease = false
@@ -762,6 +863,9 @@ public final class InputCapture: @unchecked Sendable {
             _expectWarpDelta = false
             _isParkedAtCenter = true
             _alreadyWarpedOnTap = true
+            if _hasSlaveExitShield {
+                _shieldGeneration &+= 1
+            }
             _hasSlaveExitShield = false
             _expectSlaveShieldWarp = false
             return true
@@ -786,6 +890,9 @@ public final class InputCapture: @unchecked Sendable {
             _isControllingRemote = false
             _isBeingControlledByRemote = false
             _remoteButtonMask = 0
+            if _hasSlaveExitShield {
+                _shieldGeneration &+= 1
+            }
             _hasSlaveExitShield = false
             _expectSlaveShieldWarp = false
             _expectWarpDelta = false
@@ -859,49 +966,11 @@ public final class InputCapture: @unchecked Sendable {
             return handleRemoteControlEvent(type: type, event: event)
         } else if beingControlled {
             // 被对端控制期间，除了紧急退出热键，也允许通过从机本机键盘直接触发截图标注
-            if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged || type == .leftMouseDown || type == .rightMouseDown {
-            let isMoveEvent = (type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged)
-            enum ShieldAction {
-                case none
-                case swallowWarp
-                case dismiss
-            }
-            let shieldAct = stateLock.withLock { () -> ShieldAction in
-                guard _hasSlaveExitShield else { return .none }
-                if isMoveEvent && _expectSlaveShieldWarp {
-                    let dx = event.getDoubleValueField(.mouseEventDeltaX)
-                    let dy = event.getDoubleValueField(.mouseEventDeltaY)
-                    if (dx == 0 && dy == 0) || WarpDeltaFilter.shouldSuppress(
-                        dx: dx,
-                        dy: dy,
-                        eventLocation: event.location,
-                        parkPoint: _slaveShieldPoint,
-                        warpOrigin: _slaveShieldWarpOrigin
-                    ) {
-                        _expectSlaveShieldWarp = false
-                        return .swallowWarp
-                    }
-                }
-                _hasSlaveExitShield = false
-                _expectSlaveShieldWarp = false
-                return .dismiss
-            }
-            switch shieldAct {
-            case .swallowWarp:
+            if handleSlaveExitShieldOnTap(type: type, event: event) {
                 return Unmanaged.passUnretained(event)
-            case .dismiss:
-                MacCursorController.show()
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.slaveExitShieldPanel?.orderOut(nil)
-                    }
-                }
-            case .none:
-                break
             }
-        }
 
-        if type == .keyDown {
+            if type == .keyDown {
                 let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                 let flags = event.flags
                 if keyCode == 53 && flags.contains(.maskControl) && flags.contains(.maskAlternate) {
@@ -938,6 +1007,65 @@ public final class InputCapture: @unchecked Sendable {
         }
     }
 
+    /// 处理或解除从机退出后挂起的光标隐藏遮罩；返回 `true` 表示当前为遮罩归位触发的合成事件，应直接透传结束本帧处理
+    private func handleSlaveExitShieldOnTap(type: CGEventType, event: CGEvent) -> Bool {
+        guard type == .mouseMoved
+            || type == .leftMouseDragged
+            || type == .rightMouseDragged
+            || type == .otherMouseDragged
+            || type == .leftMouseDown
+            || type == .rightMouseDown
+        else { return false }
+        let isMoveEvent = (
+            type == .mouseMoved
+            || type == .leftMouseDragged
+            || type == .rightMouseDragged
+            || type == .otherMouseDragged
+        )
+        enum ShieldAction {
+            case none
+            case swallowWarp
+            case dismiss
+        }
+        let shieldAct = stateLock.withLock { () -> ShieldAction in
+            guard _hasSlaveExitShield else { return .none }
+            if isMoveEvent && _expectSlaveShieldWarp {
+                let dx = event.getDoubleValueField(.mouseEventDeltaX)
+                let dy = event.getDoubleValueField(.mouseEventDeltaY)
+                if (dx == 0 && dy == 0) || WarpDeltaFilter.shouldSuppress(
+                    dx: dx,
+                    dy: dy,
+                    eventLocation: event.location,
+                    parkPoint: _slaveShieldPoint,
+                    warpOrigin: _slaveShieldWarpOrigin
+                ) {
+                    _expectSlaveShieldWarp = false
+                    return .swallowWarp
+                }
+            }
+            _hasSlaveExitShield = false
+            _expectSlaveShieldWarp = false
+            _shieldGeneration &+= 1
+            return .dismiss
+        }
+        switch shieldAct {
+        case .swallowWarp:
+            return true
+        case .dismiss:
+            _ = MacCursorController.show()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.slaveExitShieldPanel?.orderOut(nil)
+                    NSCursor.setHiddenUntilMouseMoves(false)
+                    NSCursor.arrow.set()
+                }
+            }
+            return false
+        case .none:
+            return false
+        }
+    }
+
     private func handleLocalModeEvent(
         type: CGEventType,
         event: CGEvent,
@@ -949,46 +1077,8 @@ public final class InputCapture: @unchecked Sendable {
         cmdShiftEnabled: Bool,
         snipActive: Bool
     ) -> Unmanaged<CGEvent>? {
-        if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged || type == .leftMouseDown || type == .rightMouseDown {
-            let isMoveEvent = (type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged)
-            enum ShieldAction {
-                case none
-                case swallowWarp
-                case dismiss
-            }
-            let shieldAct = stateLock.withLock { () -> ShieldAction in
-                guard _hasSlaveExitShield else { return .none }
-                if isMoveEvent && _expectSlaveShieldWarp {
-                    let dx = event.getDoubleValueField(.mouseEventDeltaX)
-                    let dy = event.getDoubleValueField(.mouseEventDeltaY)
-                    if (dx == 0 && dy == 0) || WarpDeltaFilter.shouldSuppress(
-                        dx: dx,
-                        dy: dy,
-                        eventLocation: event.location,
-                        parkPoint: _slaveShieldPoint,
-                        warpOrigin: _slaveShieldWarpOrigin
-                    ) {
-                        _expectSlaveShieldWarp = false
-                        return .swallowWarp
-                    }
-                }
-                _hasSlaveExitShield = false
-                _expectSlaveShieldWarp = false
-                return .dismiss
-            }
-            switch shieldAct {
-            case .swallowWarp:
-                return Unmanaged.passUnretained(event)
-            case .dismiss:
-                MacCursorController.show()
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.slaveExitShieldPanel?.orderOut(nil)
-                    }
-                }
-            case .none:
-                break
-            }
+        if handleSlaveExitShieldOnTap(type: type, event: event) {
+            return Unmanaged.passUnretained(event)
         }
 
         if type == .keyDown {
@@ -1350,6 +1440,9 @@ public final class InputCapture: @unchecked Sendable {
                     _expectWarpDelta = true
                     _isParkedAtCenter = false
                     _alreadyWarpedOnTap = true
+                    if _hasSlaveExitShield {
+                        _shieldGeneration &+= 1
+                    }
                     _hasSlaveExitShield = false
                     _expectSlaveShieldWarp = false
                     return true
@@ -1599,6 +1692,9 @@ public final class InputCapture: @unchecked Sendable {
             _expectWarpDelta = true
             _isParkedAtCenter = false
             _alreadyWarpedOnTap = true
+            if _hasSlaveExitShield {
+                _shieldGeneration &+= 1
+            }
             _hasSlaveExitShield = false
             _expectSlaveShieldWarp = false
             return true

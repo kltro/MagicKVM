@@ -532,9 +532,10 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.onDirectHIDSend = { message in
             fastNetwork.sendActiveHID(message)
         }
-        self.inputInjector.onDidEndSessionParkCursor = { previousPoint, hidePoint in
+        self.inputInjector.onDidEndSessionParkCursor = { previousPoint, hidePoint, sessionGen in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    guard fastInjector.isCurrentInactiveSession(generation: sessionGen) else { return }
                     fastCapture.showSlaveExitCursorShield(from: previousPoint, at: hidePoint)
                 }
             }
@@ -850,8 +851,12 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func disconnectPeer(id: String) {
+        let shouldHideShield = (activeControllerPeerID == id || connectedPeers.count <= 1)
         if activeControlledPeerID == id || activeControllerPeerID == id {
             forceReturnLocalControl()
+        }
+        if shouldHideShield {
+            inputCapture.hideSlaveExitCursorShield()
         }
         networkManager.disconnect(peerID: id)
     }
@@ -1352,6 +1357,7 @@ public final class AppCoordinator: ObservableObject {
         inputCapture.isDestinationDragRelayWaitingLocalRelease = false
         inputCapture.setControllingRemote(false)
         inputCapture.setBeingControlledByRemote(false)
+        inputCapture.hideSlaveExitCursorShield()
         inputInjector.isDragRelayReceiving = false
         inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
@@ -2035,8 +2041,13 @@ extension AppCoordinator: InputInjectorDelegate {
         isMultiProtocol: Bool,
         normalizedOffset: Double,
         previousCursorPoint: CGPoint,
-        parkedHidePoint: CGPoint
+        parkedHidePoint: CGPoint,
+        sessionGeneration: UInt64
     ) {
+        guard injector.isCurrentInactiveSession(generation: sessionGeneration) else {
+            DiagnosticLogger.shared.info("kvm.cross", "忽略过期从机退出回调: gen=\(sessionGeneration)")
+            return
+        }
         let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
         activeControllerPeerID = nil
         activeIncomingReturnEdge = nil
@@ -2174,8 +2185,13 @@ extension AppCoordinator: InputInjectorDelegate {
         isMultiProtocol: Bool,
         normalizedOffset: Double,
         previousCursorPoint: CGPoint,
-        parkedHidePoint: CGPoint
+        parkedHidePoint: CGPoint,
+        sessionGeneration: UInt64
     ) {
+        guard injector.isCurrentInactiveSession(generation: sessionGeneration) else {
+            DiagnosticLogger.shared.info("kvm.cross", "忽略过期从机退出回调: gen=\(sessionGeneration)")
+            return
+        }
         let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
         let urls = cachedRemoteDragURLs.isEmpty
             ? InputCapture.resolveDraggedFileURLs(from: NSPasteboard(name: .drag))

@@ -1503,4 +1503,88 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertFalse(statesA.contains { if case .awaitingPairing = $0 { return true }; return false })
         XCTAssertFalse(statesB.contains { if case .awaitingPairing = $0 { return true }; return false })
     }
+
+    func testCursorVisibilityStateBalanceRecoveryAndErrorHandling() {
+        // 1. 正常 hide -> show 严格 1:1 平衡，且重复 hide 幂等不叠加计数
+        var state = CursorVisibilityState(maxRecoveryShowCalls: 4)
+        var hideCallCount = 0
+        var showCallCount = 0
+        var systemHiddenDepth = 0
+
+        XCTAssertTrue(state.hide {
+            hideCallCount += 1
+            systemHiddenDepth += 1
+            return true
+        })
+        XCTAssertTrue(state.hide {
+            hideCallCount += 1
+            systemHiddenDepth += 1
+            return true
+        })
+        XCTAssertEqual(hideCallCount, 1)
+        XCTAssertEqual(state.hideDepth, 1)
+
+        let normalShow = state.show(
+            performShow: {
+                showCallCount += 1
+                systemHiddenDepth = max(0, systemHiddenDepth - 1)
+                return true
+            },
+            queryVisible: {
+                systemHiddenDepth == 0
+            }
+        )
+        XCTAssertEqual(showCallCount, 1)
+        XCTAssertEqual(state.hideDepth, 0)
+        XCTAssertEqual(
+            normalShow,
+            CursorVisibilityState.ShowResult(showCalls: 1, recoveryCalls: 0, finalVisible: true, hadAPIError: false)
+        )
+
+        // 2. performHide 失败时不递增 hideDepth
+        var failState = CursorVisibilityState(maxRecoveryShowCalls: 4)
+        XCTAssertFalse(failState.hide { false })
+        XCTAssertEqual(failState.hideDepth, 0)
+
+        // 3. WindowServer 计数失步（hideDepth == 0 但系统仍报告不可见 3 次后转可见）时自动补调自愈
+        var desyncState = CursorVisibilityState(maxRecoveryShowCalls: 6)
+        var osDepth = 3
+        let recovered = desyncState.show(
+            performShow: {
+                osDepth = max(0, osDepth - 1)
+                return true
+            },
+            queryVisible: {
+                osDepth == 0
+            }
+        )
+        XCTAssertEqual(
+            recovered,
+            CursorVisibilityState.ShowResult(showCalls: 0, recoveryCalls: 3, finalVisible: true, hadAPIError: false)
+        )
+
+        // 4. 持续不可见时受 maxRecoveryShowCalls 上限保护不死循环
+        var stuckState = CursorVisibilityState(maxRecoveryShowCalls: 3)
+        let capped = stuckState.show(
+            performShow: { true },
+            queryVisible: { false }
+        )
+        XCTAssertEqual(
+            capped,
+            CursorVisibilityState.ShowResult(showCalls: 0, recoveryCalls: 3, finalVisible: false, hadAPIError: false)
+        )
+
+        // 5. performShow 失败时立即停止并置 hadAPIError == true
+        var errState = CursorVisibilityState(maxRecoveryShowCalls: 4)
+        XCTAssertTrue(errState.hide { true })
+        let errored = errState.show(
+            performShow: { false },
+            queryVisible: { false }
+        )
+        XCTAssertEqual(errState.hideDepth, 1)
+        XCTAssertEqual(
+            errored,
+            CursorVisibilityState.ShowResult(showCalls: 0, recoveryCalls: 0, finalVisible: false, hadAPIError: true)
+        )
+    }
 }
