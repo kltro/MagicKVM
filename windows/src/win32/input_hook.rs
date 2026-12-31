@@ -94,6 +94,7 @@ pub struct InputCapture {
     is_controlling_remote: AtomicBool,
     is_edge_drop_enabled: AtomicBool,
     is_seamless_drag_relay_active: AtomicBool,
+    is_file_transfer_mode_active: AtomicBool,
     dest_drag_relay_waiting: AtomicBool,
     edge_towards_peer: AtomicU8,
     park_x: AtomicI32,
@@ -128,6 +129,7 @@ impl InputCapture {
             is_controlling_remote: AtomicBool::new(false),
             is_edge_drop_enabled: AtomicBool::new(true),
             is_seamless_drag_relay_active: AtomicBool::new(false),
+            is_file_transfer_mode_active: AtomicBool::new(false),
             dest_drag_relay_waiting: AtomicBool::new(false),
             edge_towards_peer: AtomicU8::new(edge_to_u8(ScreenEdge::Right)),
             park_x: AtomicI32::new(0),
@@ -179,6 +181,13 @@ impl InputCapture {
 
     pub fn set_seamless_drag_relay_active(&self, active: bool) {
         self.is_seamless_drag_relay_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn set_file_transfer_mode_active(&self, active: bool) {
+        self.is_file_transfer_mode_active.store(active, Ordering::SeqCst);
+        if active {
+            self.reset_drag_state();
+        }
     }
 
     pub fn set_dest_drag_relay_waiting(&self, waiting: bool) {
@@ -501,8 +510,10 @@ impl InputCapture {
 
                 let is_lbutton_down = unsafe { (GetKeyState(0x01) as u16 & 0x8000) != 0 };
                 if is_lbutton_down {
-                    // 拖动靠近跨屏边缘时唤出 EdgeDropWindow（或无缝接力隐形感应带）
-                    if self.is_edge_drop_enabled.load(Ordering::SeqCst) {
+                    // 拖动靠近跨屏边缘时唤出 EdgeDropWindow（或无缝接力隐形感应带）；开启文件传输模式时按方案 A 屏蔽旧热区/接力带
+                    if self.is_edge_drop_enabled.load(Ordering::SeqCst)
+                        && !self.is_file_transfer_mode_active.load(Ordering::SeqCst)
+                    {
                         let showing = self.drop_panel_showing.load(Ordering::SeqCst);
                         let moved_enough = if self.has_drag_start.load(Ordering::SeqCst) {
                             let sx = self.drag_start_x.load(Ordering::SeqCst) as f64;

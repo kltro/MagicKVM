@@ -281,6 +281,11 @@ public final class InputCapture: @unchecked Sendable {
         set { stateLock.withLock { _isEdgeDropEnabled = newValue } }
     }
 
+    public var fileTransferModeEdgesMask: UInt8 {
+        get { stateLock.withLock { _fileTransferModeEdgesMask } }
+        set { stateLock.withLock { _fileTransferModeEdgesMask = newValue } }
+    }
+
     public var isSeamlessDragRelayEnabled: Bool {
         get { stateLock.withLock { _isSeamlessDragRelayEnabled } }
         set { stateLock.withLock { _isSeamlessDragRelayEnabled = newValue } }
@@ -331,6 +336,7 @@ public final class InputCapture: @unchecked Sendable {
     private var _activeLocalEdgesMask: UInt8 = ScreenEdge.right.bitMask
     private var _edgeTolerance: CGFloat = 1.5
     private var _isEdgeDropEnabled: Bool = true
+    private var _fileTransferModeEdgesMask: UInt8 = 0
     private var _isSeamlessDragRelayEnabled: Bool = true
     private var _seamlessRelayEdgesMask: UInt8 = 0
     private var _isDestinationDragRelayWaitingLocalRelease: Bool = false
@@ -1181,7 +1187,7 @@ public final class InputCapture: @unchecked Sendable {
                 return Unmanaged.passUnretained(event)
             }
             if !snipActive && dropEnabled && edgesMask != 0 {
-                let (seamlessOn, relayMask, awaitingStealth, prevPoint, hasPrev, dragStart, inspectDone, lastInspectPt, hasFiles, needsCapture) = stateLock.withLock {
+                let (seamlessOn, relayMask, ftMask, awaitingStealth, prevPoint, hasPrev, dragStart, inspectDone, lastInspectPt, hasFiles, needsCapture) = stateLock.withLock {
                     let prev = _lastRelayTrackPoint
                     let hadPrev = _hasLastRelayTrackPoint
                     _lastRelayTrackPoint = loc
@@ -1189,6 +1195,7 @@ public final class InputCapture: @unchecked Sendable {
                     return (
                         _isSeamlessDragRelayEnabled,
                         _seamlessRelayEdgesMask,
+                        _fileTransferModeEdgesMask,
                         _awaitingStealthCapture,
                         prev,
                         hadPrev,
@@ -1203,11 +1210,14 @@ public final class InputCapture: @unchecked Sendable {
                     return Unmanaged.passUnretained(event)
                 }
 
+                let effectiveRelayMask = relayMask & ~ftMask
+                let fallbackMask = (seamlessOn ? (edgesMask & ~relayMask) : edgesMask) & ~ftMask
+
                 let movedEnough = dragStart.map { hypot(loc.x - $0.x, loc.y - $0.y) >= 12.0 } ?? true
                 let movedSinceInspect = hypot(loc.x - lastInspectPt.x, loc.y - lastInspectPt.y) >= 28.0
 
                 // 未检测到文件时，支持延迟写入 drag pasteboard 的应用在移动 >= 28pt 后最多探测一次（避免每帧派发）
-                if movedEnough && !hasFiles && (!inspectDone || movedSinceInspect) {
+                if (effectiveRelayMask != 0 || fallbackMask != 0) && movedEnough && !hasFiles && (!inspectDone || movedSinceInspect) {
                     let shouldInspect = stateLock.withLock { () -> Bool in
                         if _isDragInspectScheduled { return false }
                         _pendingDragPoint = loc
@@ -1222,15 +1232,15 @@ public final class InputCapture: @unchecked Sendable {
                     }
                 }
 
-                // 若当前有活跃的文件拖拽且开启了无缝接力，优先检测是否撞击支持 v3 接力的边缘（使用原始硬件位移防止贴边被钳位成 0）
-                if seamlessOn && relayMask != 0 && movedEnough && hasFiles {
+                // 若当前有活跃的文件拖拽且开启了无缝接力，优先检测是否撞击支持 v3 接力的边缘（文件传输模式活跃边缘按方案 A 屏蔽接力）
+                if seamlessOn && effectiveRelayMask != 0 && movedEnough && hasFiles {
                     let rawDX = event.getDoubleValueField(.mouseEventDeltaX)
                     let rawDY = event.getDoubleValueField(.mouseEventDeltaY)
                     let dx = (rawDX != 0 || rawDY != 0) ? rawDX : (hasPrev ? (loc.x - prevPoint.x) : 0)
                     let dy = (rawDX != 0 || rawDY != 0) ? rawDY : (hasPrev ? (loc.y - prevPoint.y) : 0)
                     var hitRelayEdge: ScreenEdge?
                     var hitNormalized: Double = 0.5
-                    for edge in ScreenEdge.allCases where (relayMask & edge.bitMask) != 0 {
+                    for edge in ScreenEdge.allCases where (effectiveRelayMask & edge.bitMask) != 0 {
                         let bounds = displayGeometry.edgeBounds(for: edge)
                         if let normalized = ScreenGeometry.checkEdgeCrossing(
                             point: loc,
@@ -1288,8 +1298,7 @@ public final class InputCapture: @unchecked Sendable {
                     }
                 }
 
-                // 旧版边缘投送热区仅对不支持 v3 无缝接力的边缘启用
-                let fallbackMask = seamlessOn ? (edgesMask & ~relayMask) : edgesMask
+                // 旧版边缘投送热区仅对不支持 v3 无缝接力且未开启文件传输模式的边缘启用
                 if fallbackMask != 0 {
                     var nearFallbackEdge = false
                     for edge in ScreenEdge.allCases where (fallbackMask & edge.bitMask) != 0 {
@@ -1812,7 +1821,8 @@ public final class InputCapture: @unchecked Sendable {
 
         let seamlessOn = isSeamlessDragRelayEnabled
         let relayMask = seamlessRelayEdgesMask
-        let edgesMask = seamlessOn ? (activeLocalEdgesMask & ~relayMask) : activeLocalEdgesMask
+        let ftMask = fileTransferModeEdgesMask
+        let edgesMask = (seamlessOn ? (activeLocalEdgesMask & ~relayMask) : activeLocalEdgesMask) & ~ftMask
         if let active = activeDropEdge {
             let bounds = displayGeometry.edgeBounds(for: active)
             if (edgesMask & active.bitMask) == 0 || !ScreenGeometry.isNearEdge(

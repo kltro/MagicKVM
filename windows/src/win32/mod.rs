@@ -7,6 +7,7 @@ pub mod input_hook;
 pub mod input_inject;
 pub mod service;
 pub mod snipaste;
+pub mod transfer_dock;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -39,6 +40,7 @@ use crate::win32::drag_relay::{DragRelayManager, DragRelayObserver};
 use crate::win32::input_hook::{InputCapture, InputCaptureObserver};
 use crate::win32::input_inject::{InputInjector, InputInjectorObserver};
 use crate::win32::service::{InputAgentClient, ServiceInstallState};
+use crate::win32::transfer_dock::{FileTransferDockManager, FileTransferDockObserver};
 
 pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 10;
 pub const WM_APP_EDGE_DROP_SHOW: u32 = WM_APP + 11;
@@ -49,6 +51,7 @@ pub const WM_APP_EDGE_DROP_FORCE_HIDE: u32 = WM_APP + 15;
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 16;
 pub const WM_APP_APPLY_CLIPBOARD: u32 = WM_APP + 17;
 pub const WM_APP_SYNC_LOCAL_CLIPBOARD: u32 = WM_APP + 18;
+pub const WM_APP_DOCK_PICK_FILES: u32 = WM_APP + 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvmRole {
@@ -114,6 +117,7 @@ pub struct UiSnapshot {
     pub edge_towards_peer: ScreenEdge,
     pub edge_drop_enabled: bool,
     pub seamless_drag_relay_enabled: bool,
+    pub file_transfer_mode_enabled: bool,
     pub clipboard_sync_enabled: bool,
     pub smart_modifier_mapping: bool,
     pub f1_screenshot_enabled: bool,
@@ -141,6 +145,8 @@ struct CoordinatorInner {
     edge_towards_peer: ScreenEdge,
     edge_drop_enabled: bool,
     seamless_drag_relay_enabled: bool,
+    file_transfer_mode_enabled: bool,
+    connected_peer_platform: PeerPlatform,
     connected_protocol_version: i32,
     clipboard_sync_enabled: bool,
     smart_modifier_mapping: bool,
@@ -180,6 +186,7 @@ pub struct WinCoordinator {
     capture: Arc<InputCapture>,
     injector: Arc<InputInjector>,
     drag_relay: Arc<DragRelayManager>,
+    transfer_dock: Arc<FileTransferDockManager>,
     agent_client: Arc<InputAgentClient>,
     mdns: Arc<MdnsService>,
     inner: Mutex<CoordinatorInner>,
@@ -332,6 +339,34 @@ impl DragRelayObserver for BridgeAdapter {
     }
 }
 
+impl FileTransferDockObserver for BridgeAdapter {
+    fn on_drop_files(&self, paths: Vec<PathBuf>) {
+        if let Some(c) = self.coord.upgrade() {
+            c.send_files(paths);
+        }
+    }
+    fn on_pick_files(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.post_dock_pick_files();
+        }
+    }
+    fn on_clear_completed(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.clear_completed_transfers();
+        }
+    }
+    fn on_open_drop_dir(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.open_drop_dir_in_explorer();
+        }
+    }
+    fn on_exit_mode(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.set_file_transfer_mode_enabled(false);
+        }
+    }
+}
+
 impl WinCoordinator {
     pub fn create() -> Result<Arc<Self>, String> {
         init_winsock();
@@ -376,6 +411,7 @@ impl WinCoordinator {
             let obs_capture: Arc<dyn InputCaptureObserver> = adapter.clone();
             let obs_injector: Arc<dyn InputInjectorObserver> = adapter.clone();
             let obs_relay: Arc<dyn DragRelayObserver> = adapter.clone();
+            let obs_dock: Arc<dyn FileTransferDockObserver> = adapter.clone();
 
             let network = PeerNetworkManager::new(
                 identity.clone(),
@@ -423,6 +459,7 @@ impl WinCoordinator {
             injector.set_smart_modifier_mapping(settings.smart_modifier_mapping);
             injector.set_edge_drop_enabled(settings.edge_drop_enabled);
             let drag_relay = DragRelayManager::start(obs_relay);
+            let transfer_dock = FileTransferDockManager::start(obs_dock);
 
             let weak_mdns = weak.clone();
             let mdns = MdnsService::start(
@@ -468,6 +505,7 @@ impl WinCoordinator {
                 capture,
                 injector,
                 drag_relay,
+                transfer_dock,
                 agent_client,
                 mdns,
                 inner: Mutex::new(CoordinatorInner {
@@ -479,6 +517,8 @@ impl WinCoordinator {
                     edge_towards_peer: settings.edge_towards_peer,
                     edge_drop_enabled: settings.edge_drop_enabled,
                     seamless_drag_relay_enabled: settings.seamless_drag_relay_enabled,
+                    file_transfer_mode_enabled: false,
+                    connected_peer_platform: PeerPlatform::Macos,
                     connected_protocol_version: 2,
                     clipboard_sync_enabled: settings.clipboard_sync_enabled,
                     smart_modifier_mapping: settings.smart_modifier_mapping,
@@ -635,6 +675,7 @@ impl WinCoordinator {
             logger.flush_sync();
         }
         snipaste::close_all_pinned_windows();
+        self.transfer_dock.shutdown();
         self.drag_relay.shutdown();
         self.capture.stop();
         self.injector.end_remote_session();
@@ -666,6 +707,7 @@ impl WinCoordinator {
             edge_towards_peer: st.edge_towards_peer,
             edge_drop_enabled: st.edge_drop_enabled,
             seamless_drag_relay_enabled: st.seamless_drag_relay_enabled,
+            file_transfer_mode_enabled: st.file_transfer_mode_enabled,
             clipboard_sync_enabled: st.clipboard_sync_enabled,
             smart_modifier_mapping: st.smart_modifier_mapping,
             f1_screenshot_enabled: st.f1_screenshot_enabled,
@@ -736,12 +778,14 @@ impl WinCoordinator {
             let mut st = self.inner.lock().unwrap();
             st.did_initiate_conn = false;
             st.pending_outgoing_endpoint = None;
+            st.file_transfer_mode_enabled = false;
             if st.last_connected_peer.take().is_some() {
                 save_settings_locked(&self.config_dir, &st);
             }
         }
         self.reset_kvm_and_transfers("连接已手动断开");
         self.network.disconnect();
+        self.notify_ui();
     }
 
     pub fn respond_to_pairing(&self, accepted: bool) {
@@ -779,7 +823,91 @@ impl WinCoordinator {
                 edge_towards_peer: edge,
             });
         }
+        self.sync_transfer_dock();
         self.notify_ui();
+    }
+
+    pub fn set_file_transfer_mode_enabled(&self, enabled: bool) {
+        self.apply_file_transfer_mode_enabled(enabled, false);
+    }
+
+    fn apply_file_transfer_mode_enabled(&self, enabled: bool, from_remote: bool) {
+        let should_send = {
+            let mut st = self.inner.lock().unwrap();
+            if from_remote && st.file_transfer_mode_enabled == enabled {
+                return;
+            }
+            st.file_transfer_mode_enabled = enabled;
+            !from_remote
+                && matches!(st.session_state, NetworkSessionState::Connected { .. })
+                && st.connected_protocol_version >= 5
+        };
+        if enabled {
+            self.update_edge_drop_anchor(None);
+            self.post_force_hide_edge_overlay();
+        }
+        if should_send {
+            self.network
+                .send(WireMessage::FileTransferModeConfig { enabled });
+        }
+        self.sync_transfer_dock();
+        self.notify_ui();
+    }
+
+    pub fn refresh_file_transfer_dock(&self) {
+        self.sync_transfer_dock();
+    }
+
+    fn sync_transfer_dock(&self) {
+        let (visible, edge, peer_name, peer_platform, transfers) = {
+            let st = self.inner.lock().unwrap();
+            let connected = matches!(st.session_state, NetworkSessionState::Connected { .. });
+            let visible = connected && st.file_transfer_mode_enabled;
+            (
+                visible,
+                st.edge_towards_peer,
+                st.connected_peer_name.clone(),
+                st.connected_peer_platform,
+                st.transfers.clone(),
+            )
+        };
+        self.capture.set_file_transfer_mode_active(visible);
+        self.injector.set_file_transfer_mode_active(visible);
+        self.transfer_dock.sync_state(
+            visible,
+            edge,
+            &peer_name,
+            peer_platform,
+            &transfers,
+            &self.display,
+        );
+    }
+
+    fn post_dock_pick_files(&self) {
+        let hwnd = self.inner.lock().unwrap().ui_hwnd as HWND;
+        if !hwnd.is_null() && !self.shutting_down.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_DOCK_PICK_FILES, 0, 0);
+            }
+        }
+    }
+
+    fn open_drop_dir_in_explorer(&self) {
+        let dir = self.inner.lock().unwrap().drop_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let mut path_w: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
+        path_w.push(0);
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                path_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
+            );
+        }
     }
 
     pub fn set_edge_drop_enabled(&self, enabled: bool) {
@@ -1449,6 +1577,7 @@ impl WinCoordinator {
             st.transfers
                 .retain(|r| r.status == TransferStatus::InProgress);
         }
+        self.sync_transfer_dock();
         self.notify_ui();
     }
 
@@ -1524,6 +1653,7 @@ impl WinCoordinator {
         let mut connected_platform: Option<PeerPlatform> = None;
         let mut connected_flag = false;
         let mut seamless_relay_active: Option<bool> = None;
+        let mut send_transfer_mode_sync: Option<bool> = None;
 
         {
             let mut st = self.inner.lock().unwrap();
@@ -1537,11 +1667,15 @@ impl WinCoordinator {
                     ..
                 } => {
                     st.connected_peer_name = remote_name.clone();
+                    st.connected_peer_platform = *remote_platform;
                     st.connected_protocol_version = *remote_protocol_version;
                     st.last_notice = None;
                     connected_platform = Some(*remote_platform);
                     connected_flag = true;
                     seamless_relay_active = Some(st.seamless_drag_relay_enabled && *remote_protocol_version >= 3);
+                    if st.file_transfer_mode_enabled && *remote_protocol_version >= 5 {
+                        send_transfer_mode_sync = Some(true);
+                    }
                     st.did_initiate_conn = false;
 
                     let outgoing_ep = st.pending_outgoing_endpoint.take();
@@ -1600,6 +1734,11 @@ impl WinCoordinator {
         if let Some(reason) = reset_reason {
             self.reset_kvm_and_transfers(&reason);
         }
+        if let Some(enabled) = send_transfer_mode_sync {
+            self.network
+                .send(WireMessage::FileTransferModeConfig { enabled });
+        }
+        self.sync_transfer_dock();
         self.notify_ui();
     }
 
@@ -1615,6 +1754,7 @@ impl WinCoordinator {
                     st.is_applying_remote_edge = false;
                 }
                 self.capture.set_edge_towards_peer(opp);
+                self.sync_transfer_dock();
                 self.notify_ui();
             }
             WireMessage::SmartModifierMappingConfig { enabled } => {
@@ -1625,6 +1765,9 @@ impl WinCoordinator {
                 }
                 self.injector.set_smart_modifier_mapping(enabled);
                 self.notify_ui();
+            }
+            WireMessage::FileTransferModeConfig { enabled } => {
+                self.apply_file_transfer_mode_enabled(enabled, true);
             }
             WireMessage::EnterRemote {
                 return_edge,
@@ -2001,6 +2144,7 @@ impl WinCoordinator {
                 crate::diagnostics::info("transfer", &msg);
             }
         }
+        self.sync_transfer_dock();
         self.notify_ui();
     }
 
@@ -2040,6 +2184,16 @@ impl WinCoordinator {
         self.drag_relay.cancel(None);
         self.update_edge_drop_anchor(None);
         self.post_force_hide_edge_overlay();
+        self.capture.set_file_transfer_mode_active(false);
+        self.injector.set_file_transfer_mode_active(false);
+        self.transfer_dock.sync_state(
+            false,
+            ScreenEdge::Right,
+            "对端设备",
+            PeerPlatform::Macos,
+            &[],
+            &self.display,
+        );
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
         self.clipboard.clear_pending_and_reset_dedup();
         self.transfer.cancel_all_active(reason);

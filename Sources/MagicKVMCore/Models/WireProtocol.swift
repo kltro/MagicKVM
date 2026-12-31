@@ -65,6 +65,7 @@ public enum WireMessage: Sendable, Equatable {
     case pairingDecision(accepted: Bool)
     case peerEdgeConfig(edgeTowardsPeer: ScreenEdge)
     case smartModifierMappingConfig(enabled: Bool)
+    case fileTransferModeConfig(enabled: Bool)
 
     // KVM 会话切换
     case enterRemote(returnEdge: ScreenEdge, normalizedPos: Double)
@@ -142,6 +143,7 @@ public enum WireMessageCodec {
         case pairingDecision(accepted: Bool)
         case peerEdgeConfig(edgeTowardsPeer: ScreenEdge)
         case smartModifierMappingConfig(enabled: Bool)
+        case fileTransferModeConfig(enabled: Bool)
         case enterRemote(returnEdge: ScreenEdge, normalizedPos: Double)
         case leaveRemote(normalizedPos: Double)
         case clipboardText(String)
@@ -175,6 +177,7 @@ public enum WireMessageCodec {
             case pairingDecision
             case peerEdgeConfig
             case smartModifierMappingConfig
+            case fileTransferModeConfig
             case enterRemote
             case leaveRemote
             case clipboardText
@@ -198,6 +201,8 @@ public enum WireMessageCodec {
                 self = .peerEdgeConfig(edgeTowardsPeer: try container.decode(ScreenEdge.self, forKey: .edgeTowardsPeer))
             case .smartModifierMappingConfig:
                 self = .smartModifierMappingConfig(enabled: try container.decode(Bool.self, forKey: .enabled))
+            case .fileTransferModeConfig:
+                self = .fileTransferModeConfig(enabled: try container.decode(Bool.self, forKey: .enabled))
             case .enterRemote:
                 self = .enterRemote(
                     returnEdge: try container.decode(ScreenEdge.self, forKey: .returnEdge),
@@ -247,6 +252,9 @@ public enum WireMessageCodec {
                 try container.encode(edge, forKey: .edgeTowardsPeer)
             case .smartModifierMappingConfig(let enabled):
                 try container.encode(MessageType.smartModifierMappingConfig, forKey: .type)
+                try container.encode(enabled, forKey: .enabled)
+            case .fileTransferModeConfig(let enabled):
+                try container.encode(MessageType.fileTransferModeConfig, forKey: .type)
                 try container.encode(enabled, forKey: .enabled)
             case .enterRemote(let returnEdge, let normalizedPos):
                 try container.encode(MessageType.enterRemote, forKey: .type)
@@ -372,6 +380,8 @@ public enum WireMessageCodec {
             return try encodeJSON(.peerEdgeConfig(edgeTowardsPeer: edge))
         case .smartModifierMappingConfig(let enabled):
             return try encodeJSON(.smartModifierMappingConfig(enabled: enabled))
+        case .fileTransferModeConfig(let enabled):
+            return try encodeJSON(.fileTransferModeConfig(enabled: enabled))
         case .enterRemote(let returnEdge, let normalizedPos):
             return try encodeJSON(.enterRemote(returnEdge: returnEdge, normalizedPos: normalizedPos))
         case .leaveRemote(let normalizedPos):
@@ -409,6 +419,7 @@ public enum WireMessageCodec {
             case .pairingDecision(let accepted): return .pairingDecision(accepted: accepted)
             case .peerEdgeConfig(let edge): return .peerEdgeConfig(edgeTowardsPeer: edge)
             case .smartModifierMappingConfig(let enabled): return .smartModifierMappingConfig(enabled: enabled)
+            case .fileTransferModeConfig(let enabled): return .fileTransferModeConfig(enabled: enabled)
             case .enterRemote(let returnEdge, let pos): return .enterRemote(returnEdge: returnEdge, normalizedPos: pos)
             case .leaveRemote(let pos): return .leaveRemote(normalizedPos: pos)
             case .clipboardText(let text): return .clipboardText(text)

@@ -1066,6 +1066,28 @@ fn test_annotation_geom_hit_test_translate_and_resize() {
     }
 }
 
+#[test]
+fn test_file_transfer_mode_config_protocol_v5_roundtrip() {
+    use magic_kvm_core::crypto::{LocalIdentity, PeerPlatform, SessionCrypto};
+    use magic_kvm_core::protocol::{decode_wire_message, encode_wire_message, FrameChannel, WireMessage};
+
+    let tmp = std::env::temp_dir().join(format!("magickvm-ftmode-{}", uuid::Uuid::new_v4()));
+    let id = LocalIdentity::load_or_create(&tmp, "Win-Dock-Test".into(), PeerPlatform::Windows).unwrap();
+    let crypto = SessionCrypto::new(id);
+    assert_eq!(crypto.make_local_hello().protocol_version, 5);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    for enabled in [true, false] {
+        let msg = WireMessage::FileTransferModeConfig { enabled };
+        assert_eq!(msg.channel(), FrameChannel::Control);
+        let bytes = encode_wire_message(&msg).unwrap();
+        let json_str = std::str::from_utf8(&bytes[1..]).unwrap();
+        assert!(json_str.contains("\"type\":\"fileTransferModeConfig\""));
+        let decoded = decode_wire_message(&bytes).unwrap();
+        assert_eq!(decoded, msg);
+    }
+}
+
 
 
 

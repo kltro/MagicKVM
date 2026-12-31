@@ -25,6 +25,7 @@ struct InteropState {
     received_shared_screenshot: bool,
     received_enter_multi: bool,
     received_leave_edge: bool,
+    received_file_transfer_mode: bool,
     received_files: Vec<PathBuf>,
     transfer_done: bool,
 }
@@ -88,6 +89,11 @@ impl PeerObserver for TestBridge {
             {
                 let mut s = self.st.lock().unwrap();
                 s.received_leave_edge = true;
+                self.cv.notify_all();
+            }
+            WireMessage::FileTransferModeConfig { enabled: false } => {
+                let mut s = self.st.lock().unwrap();
+                s.received_file_transfer_mode = true;
                 self.cv.notify_all();
             }
             WireMessage::TransferManifest(_)
@@ -207,6 +213,7 @@ fn test_swift_and_rust_real_tcp_interop() {
             received_shared_screenshot: false,
             received_enter_multi: false,
             received_leave_edge: false,
+            received_file_transfer_mode: false,
             received_files: Vec::new(),
             transfer_done: false,
         }),
@@ -262,6 +269,7 @@ fn test_swift_and_rust_real_tcp_interop() {
         exit_edge: ScreenEdge::Top,
         normalized_pos: 0.35,
     });
+    net.send(WireMessage::FileTransferModeConfig { enabled: true });
     eng.enqueue_send(&[rust_big, rust_dir], TransferPurpose::DropZone)
         .unwrap();
 
@@ -271,6 +279,7 @@ fn test_swift_and_rust_real_tcp_interop() {
             || !st.received_shared_screenshot
             || !st.received_enter_multi
             || !st.received_leave_edge
+            || !st.received_file_transfer_mode
             || !st.transfer_done)
             && st.error.is_none()
         {

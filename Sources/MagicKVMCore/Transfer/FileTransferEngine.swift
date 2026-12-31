@@ -21,6 +21,29 @@ public struct TransferProgressRecord: Identifiable, Equatable, Sendable {
     public var completedBytes: UInt64
     public var status: TransferStatus
     public var savedURLs: [URL]
+    public let peerID: String?
+
+    public init(
+        id: String,
+        direction: TransferDirection,
+        purpose: TransferPurpose,
+        title: String,
+        totalBytes: UInt64,
+        completedBytes: UInt64,
+        status: TransferStatus,
+        savedURLs: [URL],
+        peerID: String? = nil
+    ) {
+        self.id = id
+        self.direction = direction
+        self.purpose = purpose
+        self.title = title
+        self.totalBytes = totalBytes
+        self.completedBytes = completedBytes
+        self.status = status
+        self.savedURLs = savedURLs
+        self.peerID = peerID
+    }
 
     public var fractionCompleted: Double {
         guard totalBytes > 0 else { return status == .completed ? 1.0 : 0.0 }
@@ -84,6 +107,7 @@ public final class FileTransferEngine: @unchecked Sendable {
     private struct OutgoingJob {
         let targetPeerID: String?
         let manifest: TransferManifest
+        let topLevelSourceURLs: [URL]
         let sourceFiles: [Int: URL] // itemIndex -> local file URL
         let cleanupDirectory: URL?
         var hasSentManifest: Bool = false
@@ -155,7 +179,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                     totalBytes: job.manifest.totalBytes,
                     completedBytes: job.sentBytes,
                     status: .failed(reason),
-                    savedURLs: []
+                    savedURLs: [],
+                    peerID: job.targetPeerID
                 )
             }
             self.outgoingQueue.removeAll()
@@ -173,7 +198,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                     totalBytes: job.manifest.totalBytes,
                     completedBytes: job.receivedBytes,
                     status: .failed(reason),
-                    savedURLs: []
+                    savedURLs: [],
+                    peerID: job.senderPeerID
                 )
             }
             self.incomingJobs.removeAll()
@@ -197,7 +223,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                         totalBytes: job.manifest.totalBytes,
                         completedBytes: job.sentBytes,
                         status: .failed(reason),
-                        savedURLs: []
+                        savedURLs: [],
+                        peerID: job.targetPeerID
                     )
                 } else {
                     remainingOutgoing.append(job)
@@ -247,13 +274,15 @@ public final class FileTransferEngine: @unchecked Sendable {
             totalBytes: scan.manifest.totalBytes,
             completedBytes: 0,
             status: .inProgress,
-            savedURLs: localURLs
+            savedURLs: cleanupDirectory == nil ? localURLs : [],
+            peerID: targetPeerID
         )
 
         queue.async {
             let job = OutgoingJob(
                 targetPeerID: targetPeerID,
                 manifest: scan.manifest,
+                topLevelSourceURLs: localURLs,
                 sourceFiles: scan.sourceFiles,
                 cleanupDirectory: cleanupDirectory
             )
@@ -339,7 +368,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                         totalBytes: job.manifest.totalBytes,
                         completedBytes: job.sentBytes,
                         status: .completed,
-                        savedURLs: []
+                        savedURLs: job.cleanupDirectory == nil ? job.topLevelSourceURLs : [],
+                        peerID: job.targetPeerID
                     )
                     return .transferBatchComplete(batchID: job.manifest.batchID)
                 }
@@ -381,7 +411,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                         totalBytes: job.manifest.totalBytes,
                         completedBytes: job.sentBytes,
                         status: .inProgress,
-                        savedURLs: []
+                        savedURLs: job.cleanupDirectory == nil ? job.topLevelSourceURLs : [],
+                        peerID: job.targetPeerID
                     )
 
                     return .transferChunk(
@@ -437,7 +468,8 @@ public final class FileTransferEngine: @unchecked Sendable {
             totalBytes: job.manifest.totalBytes,
             completedBytes: job.sentBytes,
             status: .failed(reason),
-            savedURLs: []
+            savedURLs: [],
+            peerID: job.targetPeerID
         )
         return .transferError(batchID: job.manifest.batchID, message: reason)
     }
@@ -520,7 +552,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                 totalBytes: manifest.totalBytes,
                 completedBytes: 0,
                 status: .inProgress,
-                savedURLs: finalURLs
+                savedURLs: finalURLs,
+                peerID: senderPeerID
             )
         } catch {
             emitProgress(
@@ -531,7 +564,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                 totalBytes: manifest.totalBytes,
                 completedBytes: 0,
                 status: .failed(error.localizedDescription),
-                savedURLs: []
+                savedURLs: [],
+                peerID: senderPeerID
             )
         }
     }
@@ -588,7 +622,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                 totalBytes: job.manifest.totalBytes,
                 completedBytes: job.receivedBytes,
                 status: .inProgress,
-                savedURLs: job.topLevelFinalURLs
+                savedURLs: job.topLevelFinalURLs,
+                peerID: job.senderPeerID
             )
         } catch {
             failIncomingJob(batchID: batchID, reason: error.localizedDescription)
@@ -677,7 +712,8 @@ public final class FileTransferEngine: @unchecked Sendable {
             totalBytes: job.manifest.totalBytes,
             completedBytes: job.receivedBytes,
             status: .completed,
-            savedURLs: job.topLevelFinalURLs
+            savedURLs: job.topLevelFinalURLs,
+            peerID: job.senderPeerID
         )
         onReceiveCompleted?(job.manifest.purpose, job.topLevelFinalURLs)
     }
@@ -696,7 +732,8 @@ public final class FileTransferEngine: @unchecked Sendable {
             totalBytes: job.manifest.totalBytes,
             completedBytes: job.receivedBytes,
             status: .failed(reason),
-            savedURLs: []
+            savedURLs: [],
+            peerID: job.senderPeerID
         )
     }
 
@@ -941,7 +978,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         totalBytes: UInt64,
         completedBytes: UInt64,
         status: TransferStatus,
-        savedURLs: [URL]
+        savedURLs: [URL],
+        peerID: String?
     ) {
         let record = TransferProgressRecord(
             id: id,
@@ -951,7 +989,8 @@ public final class FileTransferEngine: @unchecked Sendable {
             totalBytes: totalBytes,
             completedBytes: completedBytes,
             status: status,
-            savedURLs: savedURLs
+            savedURLs: savedURLs,
+            peerID: peerID
         )
         onProgressUpdate?(record)
     }

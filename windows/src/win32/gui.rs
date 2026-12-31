@@ -40,7 +40,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetMessageW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, MSG,
     MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
@@ -61,8 +62,8 @@ use crate::win32::drop_overlay::EdgeDropOverlay;
 use crate::win32::service::ServiceInstallState;
 use crate::win32::{
     snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_ACTIVATE_INSTANCE,
-    WM_APP_APPLY_CLIPBOARD, WM_APP_EDGE_DROP_FORCE_HIDE, WM_APP_EDGE_DROP_HIDE,
-    WM_APP_EDGE_DROP_SHOW, WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED,
+    WM_APP_APPLY_CLIPBOARD, WM_APP_DOCK_PICK_FILES, WM_APP_EDGE_DROP_FORCE_HIDE,
+    WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW, WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED,
     WM_APP_SYNC_LOCAL_CLIPBOARD, WM_APP_TRIGGER_SNIP,
 };
 
@@ -81,6 +82,7 @@ const ID_TRAY_CLOSE_PINS: i32 = 903;
 const ID_TRAY_RETURN: i32 = 904;
 const ID_TRAY_TOGGLE_LOG: i32 = 906;
 const ID_TRAY_EXPORT_LOGS: i32 = 907;
+const ID_TRAY_TOGGLE_TRANSFER_MODE: i32 = 908;
 const ID_TRAY_EXIT: i32 = 905;
 
 // 暗色 Studio 主题色板（对齐 macOS v1.2.14）
@@ -149,6 +151,7 @@ enum UiAction {
     ToggleAutoReconnect,
     ToggleEdgeDrop,
     ToggleSeamlessDragRelay,
+    ToggleFileTransferMode,
     ToggleDiagnosticLog,
     ExportLogs,
     OpenLogDir,
@@ -566,6 +569,20 @@ unsafe extern "system" fn main_wnd_proc(
             }
             0
         }
+        WM_APP_DOCK_PICK_FILES => {
+            let owner = if IsWindowVisible(hwnd) != 0 {
+                hwnd
+            } else {
+                std::ptr::null_mut()
+            };
+            let files = pick_files_dialog(owner);
+            if !files.is_empty() {
+                if let Some(coord) = get_coord() {
+                    coord.send_files(files);
+                }
+            }
+            0
+        }
         WM_WTSSESSION_CHANGE => {
             let event = wparam as u32;
             if matches!(
@@ -657,6 +674,7 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_ref() {
                     st.coord.display.refresh();
+                    st.coord.refresh_file_transfer_dock();
                 }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1068,6 +1086,12 @@ unsafe extern "system" fn main_wnd_proc(
                         export_logs_and_reveal(hwnd, &c);
                     }
                 }
+                ID_TRAY_TOGGLE_TRANSFER_MODE => {
+                    if let Some(c) = get_coord() {
+                        let next = !c.snapshot().file_transfer_mode_enabled;
+                        c.set_file_transfer_mode_enabled(next);
+                    }
+                }
                 ID_TRAY_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1208,6 +1232,10 @@ unsafe fn execute_action(hwnd: HWND, action: UiAction) {
         UiAction::ToggleSeamlessDragRelay => {
             let next = !coord.snapshot().seamless_drag_relay_enabled;
             coord.set_seamless_drag_relay_enabled(next);
+        }
+        UiAction::ToggleFileTransferMode => {
+            let next = !coord.snapshot().file_transfer_mode_enabled;
+            coord.set_file_transfer_mode_enabled(next);
         }
         UiAction::ToggleDiagnosticLog => {
             let next = !coord.snapshot().diagnostic_logging_enabled;
@@ -1534,6 +1562,25 @@ fn draw_header_banner(
     rx -= snip_w;
     let snip_r = make_rect(rx, btn_y, snip_w, btn_h);
     draw_pill_button(canvas, texts, st, snip_r, "立即截图 Ctrl+Alt+A", PillTone::Accent, s, UiAction::Snip);
+    rx -= (8.0 * s) as i32;
+
+    if matches!(snap.session_state, NetworkSessionState::Connected { .. }) || snap.file_transfer_mode_enabled {
+        let ft_w = (108.0 * s) as i32;
+        rx -= ft_w;
+        let ft_r = make_rect(rx, btn_y, ft_w, btn_h);
+        let ft_label = if snap.file_transfer_mode_enabled {
+            "传输模式已开"
+        } else {
+            "文件传输模式"
+        };
+        let ft_tone = if snap.file_transfer_mode_enabled {
+            PillTone::Accent
+        } else {
+            PillTone::Subtle
+        };
+        draw_pill_button(canvas, texts, st, ft_r, ft_label, ft_tone, s, UiAction::ToggleFileTransferMode);
+        rx -= (8.0 * s) as i32;
+    }
 
     // 版本号小胶囊
     let ver_x = text_x + (108.0 * s) as i32;
@@ -2537,7 +2584,7 @@ fn draw_tab_files(
     let lx = x + (16.0 * s) as i32;
     let row_w = w - (32.0 * s) as i32;
 
-    let card1_h = (182.0 * s) as i32;
+    let card1_h = (226.0 * s) as i32;
     canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
     canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
 
@@ -2562,6 +2609,13 @@ fn draw_tab_files(
         UiAction::OpenDropDir,
         UiAction::ResetDropDir,
         UiAction::ChangeDropDir,
+    );
+    cy += (44.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "文件传输模式（双端边缘常驻通信浮窗）",
+        "开启后在相邻屏幕边缘展开双边传输浮窗，显示我方发送区、对方发来区与实时进度（双端联动）",
+        snap.file_transfer_mode_enabled, UiAction::ToggleFileTransferMode,
     );
     cy += (44.0 * s) as i32;
     draw_toggle_row(
@@ -3475,10 +3529,19 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let diag_on = get_coord()
-        .map(|c| c.snapshot().diagnostic_logging_enabled)
-        .unwrap_or(false);
+    let (diag_on, ft_mode_on, can_toggle_ft) = get_coord()
+        .map(|c| {
+            let s = c.snapshot();
+            let connected = matches!(s.session_state, NetworkSessionState::Connected { .. });
+            (
+                s.diagnostic_logging_enabled,
+                s.file_transfer_mode_enabled,
+                connected || s.file_transfer_mode_enabled,
+            )
+        })
+        .unwrap_or((false, false, false));
     let s1 = to_w("打开 MagicKVM 主控制台");
+    let s_ft = to_w(if ft_mode_on { "关闭文件传输模式" } else { "开启文件传输模式" });
     let s_snip = to_w("区域截图标注 (Ctrl+Alt+A)");
     let s_pins = to_w("关闭全部贴图");
     let s2 = to_w("切回本机控制 (Ctrl+Alt+Esc)");
@@ -3486,6 +3549,17 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let s_log_export = to_w("导出诊断日志 (.zip)...");
     let s3 = to_w("退出 MagicKVM");
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW as usize, s1.as_ptr());
+    let ft_flags = if can_toggle_ft {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
+    let _ = AppendMenuW(
+        menu,
+        ft_flags,
+        ID_TRAY_TOGGLE_TRANSFER_MODE as usize,
+        s_ft.as_ptr(),
+    );
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SNIP as usize, s_snip.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_CLOSE_PINS as usize, s_pins.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_RETURN as usize, s2.as_ptr());

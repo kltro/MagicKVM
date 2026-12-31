@@ -9,6 +9,7 @@ pub mod mdns;
 pub mod peer;
 pub mod protocol;
 pub mod transfer;
+pub mod transfer_dock_layout;
 
 #[cfg(windows)]
 pub mod win32;

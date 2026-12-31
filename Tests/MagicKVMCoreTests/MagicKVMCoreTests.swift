@@ -1176,8 +1176,8 @@ final class MagicKVMCoreTests: XCTestCase {
     }
 
     func testDragRelayProtocolCodecAndPermanentDropRetention() throws {
-        // 1. 协议 v4 与 dragRelayStart / dragRelayCancel 编解码一致性
-        XCTAssertEqual(SessionCrypto.protocolVersion, 4)
+        // 1. 协议 v3+ 与 dragRelayStart / dragRelayCancel 编解码一致性
+        XCTAssertGreaterThanOrEqual(SessionCrypto.protocolVersion, 4)
 
         let startMsg = WireMessage.dragRelayStart(
             batchID: "RELAY-001",
@@ -1586,5 +1586,123 @@ final class MagicKVMCoreTests: XCTestCase {
             errored,
             CursorVisibilityState.ShowResult(showCalls: 0, recoveryCalls: 0, finalVisible: false, hadAPIError: true)
         )
+    }
+
+    func testFileTransferModeProtocolV5AndDockPlannerGeometry() throws {
+        // 1. 协议版本 v5 及 fileTransferModeConfig 编解码往返
+        XCTAssertEqual(SessionCrypto.protocolVersion, 5)
+        for flag in [true, false] {
+            let msg = WireMessage.fileTransferModeConfig(enabled: flag)
+            XCTAssertEqual(msg.channel, .control)
+            let encoded = try WireMessageCodec.encode(msg)
+            let decoded = try WireMessageCodec.decode(encoded)
+            XCTAssertEqual(decoded, msg)
+        }
+
+        // 2. 多机拓扑边缘规划：仅生成已连接在线对端，跳过离线设备，单机回退 fallbackEdge
+        var grid = LayoutGridConfiguration.defaultConfig(localName: "mini1", localPlatform: .macos)
+        grid.upsertPeerNode(deviceID: "win-offline", name: "小柒", platform: .windows, preferredEdge: .left)
+        grid.upsertPeerNode(deviceID: "mac-2", name: "mini2", platform: .macos, preferredEdge: .right)
+        grid.upsertPeerNode(deviceID: "win-top", name: "TopWin", platform: .windows, preferredEdge: .top)
+
+        let onlinePeers = [
+            FileTransferDockPeerInfo(deviceID: "mac-2", deviceName: "mini2", platform: .macos),
+            FileTransferDockPeerInfo(deviceID: "win-top", deviceName: "TopWin", platform: .windows),
+        ]
+        XCTAssertTrue(FileTransferDockPlanner.plan(
+            isEnabled: false,
+            layoutGrid: grid,
+            connectedPeers: onlinePeers,
+            fallbackEdge: .right
+        ).isEmpty)
+
+        let planned = FileTransferDockPlanner.plan(
+            isEnabled: true,
+            layoutGrid: grid,
+            connectedPeers: onlinePeers,
+            fallbackEdge: .left
+        )
+        XCTAssertEqual(planned, [
+            FileTransferDockDescriptor(peerID: "mac-2", peerName: "mini2", peerPlatform: .macos, edge: .right),
+            FileTransferDockDescriptor(peerID: "win-top", peerName: "TopWin", peerPlatform: .windows, edge: .top),
+        ])
+
+        // 单机尚未入格时回退到 fallbackEdge
+        let emptyGrid = LayoutGridConfiguration.defaultConfig(localName: "mini1", localPlatform: .macos)
+        let fallbackPlanned = FileTransferDockPlanner.plan(
+            isEnabled: true,
+            layoutGrid: emptyGrid,
+            connectedPeers: [FileTransferDockPeerInfo(deviceID: "mac-solo", deviceName: "Solo", platform: .macos)],
+            fallbackEdge: .bottom
+        )
+        XCTAssertEqual(fallbackPlanned, [
+            FileTransferDockDescriptor(peerID: "mac-solo", peerName: "Solo", peerPlatform: .macos, edge: .bottom),
+        ])
+
+        // 3. 记录按 peerID 精准分区 + 过滤 clipboardSync
+        let sampleURL = URL(fileURLWithPath: "/tmp/a.txt")
+        let records = [
+            TransferProgressRecord(id: "s-mac2", direction: .sending, purpose: .dropZone, title: "a.txt", totalBytes: 100, completedBytes: 50, status: .inProgress, savedURLs: [sampleURL], peerID: "mac-2"),
+            TransferProgressRecord(id: "c-mac2", direction: .sending, purpose: .clipboardSync, title: "clip.txt", totalBytes: 10, completedBytes: 10, status: .completed, savedURLs: [sampleURL], peerID: "mac-2"),
+            TransferProgressRecord(id: "s-other", direction: .sending, purpose: .dropZone, title: "other.txt", totalBytes: 100, completedBytes: 100, status: .completed, savedURLs: [sampleURL], peerID: "win-top"),
+            TransferProgressRecord(id: "r-mac2", direction: .receiving, purpose: .dragRelay, title: "in.zip", totalBytes: 200, completedBytes: 200, status: .completed, savedURLs: [sampleURL], peerID: "mac-2"),
+        ]
+        let partMac2 = FileTransferDockPartition.partition(records: records, forPeerID: "mac-2")
+        XCTAssertEqual(partMac2.outgoing.map(\.id), ["s-mac2"])
+        XCTAssertEqual(partMac2.incoming.map(\.id), ["r-mac2"])
+
+        // 4. FileTransferEngine peerID 透传与单对端取消隔离
+        let dropDir = try makeTempDir()
+        let srcDir = try makeTempDir()
+        let fA = srcDir.appendingPathComponent("peerA.txt")
+        let fB = srcDir.appendingPathComponent("peerB.txt")
+        try Data("AAA".utf8).write(to: fA)
+        try Data("BBB".utf8).write(to: fB)
+        let engine = FileTransferEngine(dropDirectoryURL: dropDir)
+        final class ProgressCaptureBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var records: [TransferProgressRecord] = []
+            func append(_ rec: TransferProgressRecord) {
+                lock.withLock { records.append(rec) }
+            }
+            func all() -> [TransferProgressRecord] {
+                lock.withLock { records }
+            }
+        }
+        let captureBox = ProgressCaptureBox()
+        let cancelExp = expectation(description: "Only peerA cancelled")
+        engine.onProgressUpdate = { rec in
+            captureBox.append(rec)
+            if rec.peerID == "peer-A", case .failed = rec.status {
+                cancelExp.fulfill()
+            }
+        }
+        let recA = try engine.enqueueSend(urls: [fA], purpose: .dropZone, targetPeerID: "peer-A", batchID: "batch-A")
+        let recB = try engine.enqueueSend(urls: [fB], purpose: .dropZone, targetPeerID: "peer-B", batchID: "batch-B")
+        XCTAssertEqual(recA.peerID, "peer-A")
+        XCTAssertEqual(recB.peerID, "peer-B")
+        engine.cancelTransfers(forPeer: "peer-A", reason: "断开 peerA")
+        wait(for: [cancelExp], timeout: 3.0)
+        XCTAssertTrue(captureBox.all().contains { $0.id == "batch-A" && $0.peerID == "peer-A" })
+        // peerB 仍留在发送队列可拉取
+        XCTAssertNotNil(engine.nextOutgoingChunk(forPeer: "peer-B"))
+        XCTAssertNil(engine.nextOutgoingChunk(forPeer: "peer-A"))
+
+        // 5. 四向屏幕边缘几何避让菜单栏/Dock（展开 + 折叠）
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let visible = CGRect(x: 0, y: 70, width: 1920, height: 985) // 底部 Dock 70pt，顶部菜单栏 25pt
+        let rightFrame = FileTransferDockGeometry.appKitPanelFrame(for: .right, collapsed: false, screenFrame: screen, visibleFrame: visible)
+        XCTAssertEqual(rightFrame.width, 276, accuracy: 0.1)
+        XCTAssertEqual(rightFrame.maxX, 1920 - 6, accuracy: 0.1)
+        XCTAssertGreaterThanOrEqual(rightFrame.minY, visible.minY + 6)
+        XCTAssertLessThanOrEqual(rightFrame.maxY, visible.maxY - 6)
+
+        let bottomFrame = FileTransferDockGeometry.appKitPanelFrame(for: .bottom, collapsed: false, screenFrame: screen, visibleFrame: visible)
+        XCTAssertEqual(bottomFrame.minY, visible.minY + 6, accuracy: 0.1)
+        XCTAssertEqual(bottomFrame.height, 224, accuracy: 0.1)
+
+        let topCollapsed = FileTransferDockGeometry.appKitPanelFrame(for: .top, collapsed: true, screenFrame: screen, visibleFrame: visible)
+        XCTAssertEqual(topCollapsed.maxY, visible.maxY - 6, accuracy: 0.1)
+        XCTAssertEqual(topCollapsed.height, 34, accuracy: 0.1)
     }
 }

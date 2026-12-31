@@ -254,6 +254,9 @@ pub enum WireMessage {
     SmartModifierMappingConfig {
         enabled: bool,
     },
+    FileTransferModeConfig {
+        enabled: bool,
+    },
     EnterRemote {
         return_edge: ScreenEdge,
         normalized_pos: f64,
@@ -356,6 +359,8 @@ enum JsonEnvelope {
     },
     #[serde(rename = "smartModifierMappingConfig")]
     SmartModifierMappingConfig { enabled: bool },
+    #[serde(rename = "fileTransferModeConfig")]
+    FileTransferModeConfig { enabled: bool },
     #[serde(rename = "enterRemote")]
     EnterRemote {
         #[serde(rename = "returnEdge")]
@@ -550,6 +555,9 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
         WireMessage::SmartModifierMappingConfig { enabled } => {
             encode_json(&JsonEnvelope::SmartModifierMappingConfig { enabled: *enabled })
         }
+        WireMessage::FileTransferModeConfig { enabled } => {
+            encode_json(&JsonEnvelope::FileTransferModeConfig { enabled: *enabled })
+        }
         WireMessage::EnterRemote {
             return_edge,
             normalized_pos,
@@ -626,6 +634,9 @@ pub fn decode_wire_message(data: &[u8]) -> Result<WireMessage, String> {
                 }
                 JsonEnvelope::SmartModifierMappingConfig { enabled } => {
                     WireMessage::SmartModifierMappingConfig { enabled }
+                }
+                JsonEnvelope::FileTransferModeConfig { enabled } => {
+                    WireMessage::FileTransferModeConfig { enabled }
                 }
                 JsonEnvelope::EnterRemote {
                     return_edge,

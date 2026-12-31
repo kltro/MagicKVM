@@ -179,6 +179,15 @@ public struct MainView: View {
 
             HStack(spacing: 8) {
                 ConsolePillButton(
+                    coordinator.isFileTransferModeEnabled ? "传输模式已开" : "文件传输模式",
+                    systemImage: "rectangle.split.2x1.fill",
+                    tone: coordinator.isFileTransferModeEnabled ? .accent : .subtle,
+                    isDisabled: coordinator.connectedPeers.isEmpty && !coordinator.isFileTransferModeEnabled
+                ) {
+                    coordinator.isFileTransferModeEnabled.toggle()
+                }
+
+                ConsolePillButton(
                     "立即截图",
                     systemImage: "camera.viewfinder",
                     keycap: "⌃⌥A",
@@ -540,6 +549,11 @@ public struct MainView: View {
 
                     Divider().opacity(0.45)
 
+                    ConsoleToggleRow(
+                        "文件传输模式（双端边缘常驻通信浮窗）",
+                        subtitle: "开启后在各在线设备相邻屏幕边缘展开双边传输浮窗，显示我方发送区、对方发来区与实时进度（双端联动）",
+                        isOn: $coordinator.isFileTransferModeEnabled
+                    )
                     ConsoleToggleRow(
                         "按发送设备名称自动分目录存放收到的文件",
                         subtitle: "多机协同传文件时便于区分来源设备",

@@ -53,6 +53,7 @@ public final class InputInjector: @unchecked Sendable {
     private var _isDragRelayReceiving: Bool = false
     private var _isSeamlessDragRelayEnabled: Bool = true
     private var _seamlessRelayExitMask: UInt8 = 0
+    private var _fileTransferModeEdgesMask: UInt8 = 0
     private var _remoteDragHasFiles: Bool = false
     private var _latestCursorPoint: CGPoint = .zero
     private var _mouseEventNumber: Int64 = 0
@@ -79,6 +80,11 @@ public final class InputInjector: @unchecked Sendable {
     public var seamlessRelayExitMask: UInt8 {
         get { stateLock.withLock { _seamlessRelayExitMask } }
         set { stateLock.withLock { _seamlessRelayExitMask = newValue } }
+    }
+
+    public var fileTransferModeEdgesMask: UInt8 {
+        get { stateLock.withLock { _fileTransferModeEdgesMask } }
+        set { stateLock.withLock { _fileTransferModeEdgesMask = newValue } }
     }
 
     public func setRemoteDragHasFiles(_ hasFiles: Bool) {
@@ -384,12 +390,13 @@ public final class InputInjector: @unchecked Sendable {
 
     private func applyMouseMoveOnQueue(dx: Double, dy: Double) {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
-        let (snipActive, dragRelayActive, seamlessOn, relayExitMask, remoteHasFiles, currentEventNum) = stateLock.withLock {
+        let (snipActive, dragRelayActive, seamlessOn, relayExitMask, ftMask, remoteHasFiles, currentEventNum) = stateLock.withLock {
             (
                 _isScreenshotOverlayActive,
                 _isDragRelayReceiving,
                 _isSeamlessDragRelayEnabled,
                 _seamlessRelayExitMask,
+                _fileTransferModeEdgesMask,
                 _remoteDragHasFiles,
                 _mouseEventNumber
             )
@@ -454,9 +461,9 @@ public final class InputInjector: @unchecked Sendable {
             }
         }
 
-        // 从机按住左键拖拽本机文件撞击允许接力的边缘时，无缝接力反向拖回控制端
+        // 从机按住左键拖拽本机文件撞击允许接力的边缘时，无缝接力反向拖回控制端（文件传输模式活跃边缘按方案 A 屏蔽）
         if pressedButtons.contains(0) && !snipActive && !dragRelayActive && seamlessOn && remoteHasFiles {
-            let effectiveRelayMask = exitEdgesMask & relayExitMask
+            let effectiveRelayMask = (exitEdgesMask & relayExitMask) & ~ftMask
             if effectiveRelayMask != 0 {
                 var hitRelayEdge: ScreenEdge?
                 var hitNorm: Double = 0.5
@@ -611,17 +618,18 @@ public final class InputInjector: @unchecked Sendable {
                 hypot(cursorPoint.x - $0.x, cursorPoint.y - $0.y) >= 12.0
             } ?? true
             if movedEnough {
-                let effectiveFallbackMask = seamlessOn ? (exitEdgesMask & ~relayExitMask) : exitEdgesMask
-                let nearFallbackEdge = didNotifyRemoteDragActive || ScreenEdge.allCases.contains { edge in
+                let effectiveFallbackMask = (seamlessOn ? (exitEdgesMask & ~relayExitMask) : exitEdgesMask) & ~ftMask
+                let effectiveInspectMask = (exitEdgesMask & relayExitMask) & ~ftMask
+                let nearFallbackEdge = didNotifyRemoteDragActive || (effectiveFallbackMask != 0 && ScreenEdge.allCases.contains { edge in
                     (effectiveFallbackMask & edge.bitMask) != 0 && ScreenGeometry.isNearEdge(
                         point: cursorPoint,
                         bounds: displayGeometry.edgeBounds(for: edge),
                         edge: edge,
                         threshold: InputCapture.edgeHideThreshold
                     )
-                }
+                })
                 let shouldInspectSeamless = seamlessOn
-                    && (exitEdgesMask & relayExitMask) != 0
+                    && effectiveInspectMask != 0
                     && !remoteHasFiles
                     && (!didInspectRemoteDragOnce || hypot(cursorPoint.x - lastRemoteDragInspectPoint.x, cursorPoint.y - lastRemoteDragInspectPoint.y) >= 40.0)
                 let movedForFallback = nearFallbackEdge && hypot(cursorPoint.x - lastFallbackEdgeNotifyPoint.x, cursorPoint.y - lastFallbackEdgeNotifyPoint.y) >= 6.0
@@ -636,7 +644,7 @@ public final class InputInjector: @unchecked Sendable {
                         lastRemoteDragInspectPoint = cursorPoint
                     }
                     let pt = cursorPoint
-                    let mask = exitEdgesMask
+                    let mask = effectiveFallbackMask | effectiveInspectMask
                     let shouldDispatch = remoteDragLock.withLock { () -> Bool in
                         _pendingRemoteDragPoint = pt
                         _pendingRemoteExitMask = mask

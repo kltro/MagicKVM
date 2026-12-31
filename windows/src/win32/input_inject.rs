@@ -59,6 +59,7 @@ pub struct InputInjector {
     agent_client: Arc<InputAgentClient>,
     edge_drop_enabled: AtomicBool,
     seamless_drag_relay_active: AtomicBool,
+    file_transfer_mode_active: AtomicBool,
     drag_relay_receiving: AtomicBool,
     uipi_warn_logged: AtomicBool,
     state: Mutex<InjectorState>,
@@ -76,6 +77,7 @@ impl InputInjector {
             agent_client,
             edge_drop_enabled: AtomicBool::new(true),
             seamless_drag_relay_active: AtomicBool::new(false),
+            file_transfer_mode_active: AtomicBool::new(false),
             drag_relay_receiving: AtomicBool::new(false),
             uipi_warn_logged: AtomicBool::new(false),
             state: Mutex::new(InjectorState {
@@ -116,6 +118,21 @@ impl InputInjector {
 
     pub fn set_seamless_drag_relay_active(&self, active: bool) {
         self.seamless_drag_relay_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn set_file_transfer_mode_active(&self, active: bool) {
+        self.file_transfer_mode_active.store(active, Ordering::SeqCst);
+        if active {
+            let was_showing = {
+                let mut st = self.state.lock().unwrap();
+                st.drag_origin = None;
+                st.active_drop_edge = None;
+                std::mem::replace(&mut st.drop_panel_showing, false)
+            };
+            if was_showing {
+                self.observer.on_remote_end_file_drag();
+            }
+        }
     }
 
     pub fn set_drag_relay_receiving(&self, receiving: bool) {
@@ -340,7 +357,8 @@ impl InputInjector {
                 st.cursor_y = cy;
 
                 let mut evt: Option<(ScreenEdge, i32, i32, bool)> = None;
-                if edge_drop_on && !snip_active && !relay_receiving && st.pressed_buttons.contains(&0) {
+                let ft_mode_on = self.file_transfer_mode_active.load(Ordering::SeqCst);
+                if edge_drop_on && !ft_mode_on && !snip_active && !relay_receiving && st.pressed_buttons.contains(&0) {
                     let moved_enough = st
                         .drag_origin
                         .map(|(ox, oy)| (cx - ox).hypot(cy - oy) >= 12.0)

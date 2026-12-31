@@ -49,6 +49,8 @@ public struct StatusMenuView: View {
 
             primaryScreenshotTile
 
+            fileTransferModeTile
+
             HStack(spacing: 8) {
                 PopoverActionTile(
                     symbol: "paperplane.fill",
@@ -359,6 +361,54 @@ public struct StatusMenuView: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private var fileTransferModeTile: some View {
+        let isEnabled = coordinator.isFileTransferModeEnabled
+        let canToggle = !coordinator.connectedPeers.isEmpty || isEnabled
+        return Button {
+            coordinator.isFileTransferModeEnabled.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isEnabled ? Color.accentColor : Color.secondary.opacity(0.45))
+                    .frame(width: 7, height: 7)
+                Text("文件传输模式")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(canToggle ? .primary : .secondary)
+                Text(isEnabled ? "边缘常驻浮窗已展开" : "双端相邻边缘双向传文件")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(isEnabled ? "已开启" : "开启")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isEnabled ? .white : Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        isEnabled ? Color.accentColor : Color.accentColor.opacity(0.14),
+                        in: Capsule()
+                    )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                isEnabled ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isEnabled ? Color.accentColor.opacity(0.38) : Color.primary.opacity(0.08),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!canToggle)
+        .opacity(canToggle ? 1.0 : 0.55)
     }
 
     // MARK: - Devices Glass Card

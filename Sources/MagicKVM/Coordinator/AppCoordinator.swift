@@ -232,6 +232,7 @@ public final class AppCoordinator: ObservableObject {
             persistLayoutGrid()
             syncInputCaptureLocalEdges()
             syncPeerEdgeConfigsToConnectedPeers()
+            refreshFileTransferDockPanels(structuralChange: true)
         }
     }
     @Published public var selectedTransferTargetPeerID: String?
@@ -244,6 +245,22 @@ public final class AppCoordinator: ObservableObject {
             syncInputCaptureLocalEdges()
             if !isApplyingRemoteEdgeSync, let primary = connectedPeers.first {
                 networkManager.send(.peerEdgeConfig(edgeTowardsPeer: edgeTowardsPeer), to: primary.deviceID)
+            }
+            refreshFileTransferDockPanels(structuralChange: true)
+        }
+    }
+
+    // 文件传输模式（默认关闭；开启后双端在相邻屏幕边缘常驻显示双向文件通信浮窗）
+    @Published public var isFileTransferModeEnabled: Bool = false {
+        didSet {
+            if isFileTransferModeEnabled {
+                edgeDropPanel.hidePanel()
+            }
+            refreshFileTransferDockPanels(structuralChange: true)
+            if !isApplyingRemoteFileTransferModeSync {
+                for peer in connectedPeers where peer.protocolVersion >= 5 {
+                    networkManager.send(.fileTransferModeConfig(enabled: isFileTransferModeEnabled), to: peer.deviceID)
+                }
             }
         }
     }
@@ -346,6 +363,7 @@ public final class AppCoordinator: ObservableObject {
     private let inputInjector: InputInjector
     private let clipboardBridge = ClipboardBridge()
     private let edgeDropPanel = EdgeDropPanel()
+    private let fileTransferDockController: FileTransferDockController
     private let dragRelayController: DragRelayController
     private let screenshotManager = ScreenshotManager()
     public var excludedCaptureWindowNumbersProvider: (() -> Set<Int>)?
@@ -355,6 +373,7 @@ public final class AppCoordinator: ObservableObject {
     private var knownConnectedPeerIDs: Set<String> = []
     private var isApplyingRemoteEdgeSync = false
     private var isApplyingRemoteModifierSync = false
+    private var isApplyingRemoteFileTransferModeSync = false
     private var hasPromptedAccessibilityOnRemoteRequest = false
     private var activeControlledPeerID: String?
     private var activeControllerPeerID: String?
@@ -470,6 +489,7 @@ public final class AppCoordinator: ObservableObject {
         self.fileTransferEngine = FileTransferEngine(dropDirectoryURL: savedDropDir)
         self.inputCapture = InputCapture(displayGeometry: displayGeometry)
         self.inputInjector = InputInjector(displayGeometry: displayGeometry)
+        self.fileTransferDockController = FileTransferDockController(displayGeometry: displayGeometry)
         self.dragRelayController = DragRelayController(displayGeometry: displayGeometry)
 
         self.inputCapture.edgeTowardsPeer = initialEdge
@@ -490,6 +510,31 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.delegate = self
         self.inputInjector.delegate = self
         self.edgeDropPanel.dropDelegate = self
+        self.fileTransferDockController.onDropFiles = { [weak self] peerID, urls, cleanupDir in
+            self?.sendDroppedFiles(urls, toPeerID: peerID, cleanupDirectory: cleanupDir)
+        }
+        self.fileTransferDockController.onPickFilesRequested = { [weak self] peerID in
+            self?.pickAndSendFiles(toPeerID: peerID)
+        }
+        self.fileTransferDockController.onClearCompletedRequested = { [weak self] peerID in
+            self?.clearCompletedTransfers(forPeer: peerID)
+        }
+        self.fileTransferDockController.onOpenDropDirectoryRequested = { [weak self] in
+            self?.openDropDirectoryInFinder()
+        }
+        self.fileTransferDockController.onExitModeRequested = { [weak self] in
+            self?.isFileTransferModeEnabled = false
+        }
+        self.fileTransferDockController.onOutgoingDragStarted = { [weak self] in
+            guard let self else { return }
+            self.inputCapture.syncDragPasteboardChangeCount()
+            self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
+        }
+        self.fileTransferDockController.onOutgoingDragEnded = { [weak self] in
+            guard let self else { return }
+            self.inputCapture.syncDragPasteboardChangeCount()
+            self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
+        }
         self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
         self.dragRelayController.onFilesReady = { [weak self] urls in
             guard let self else { return }
@@ -699,6 +744,7 @@ public final class AppCoordinator: ObservableObject {
         inputCapture.stop()
         inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
+        fileTransferDockController.hideAll()
         screenshotManager.closeAllPinnedScreenshots()
         networkManager.stop()
     }
@@ -846,6 +892,9 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func disconnect() {
+        isApplyingRemoteFileTransferModeSync = true
+        isFileTransferModeEnabled = false
+        isApplyingRemoteFileTransferModeSync = false
         resetKVMAndTransfers(reason: "连接已手动断开")
         networkManager.disconnectAll()
     }
@@ -1044,6 +1093,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func pickAndSendFiles(toPeerID: String? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -1091,11 +1141,35 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    public func clearCompletedTransfers() {
-        transferRecords.removeAll {
-            if case .inProgress = $0.status { return false }
+    public func clearCompletedTransfers(forPeer peerID: String? = nil) {
+        transferRecords.removeAll { record in
+            if case .inProgress = record.status { return false }
+            if let peerID, let recPeerID = record.peerID, recPeerID != peerID {
+                return false
+            }
             return true
         }
+        refreshFileTransferDockPanels(structuralChange: true)
+    }
+
+    public func refreshFileTransferDockPanels(structuralChange: Bool = false) {
+        let dockPeers = connectedPeers.map {
+            FileTransferDockPeerInfo(deviceID: $0.deviceID, deviceName: $0.deviceName, platform: $0.platform)
+        }
+        let descriptors = FileTransferDockPlanner.plan(
+            isEnabled: isFileTransferModeEnabled,
+            layoutGrid: layoutGrid,
+            connectedPeers: dockPeers,
+            fallbackEdge: edgeTowardsPeer
+        )
+        fileTransferDockController.update(
+            descriptors: descriptors,
+            records: transferRecords,
+            structuralChange: structuralChange
+        )
+        let activeMask = fileTransferDockController.activeEdgesMask
+        inputCapture.fileTransferModeEdgesMask = activeMask
+        inputInjector.fileTransferModeEdgesMask = activeMask
     }
 
     public func forceReturnLocalControl() {
@@ -1333,6 +1407,7 @@ public final class AppCoordinator: ObservableObject {
             }
         }
         syncRuntimeDiagSnapshot()
+        refreshFileTransferDockPanels()
     }
 
     private func logTransferStatusTransition(_ record: TransferProgressRecord) {
@@ -1361,6 +1436,9 @@ public final class AppCoordinator: ObservableObject {
         inputInjector.isDragRelayReceiving = false
         inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
+        fileTransferDockController.hideAll()
+        inputCapture.fileTransferModeEdgesMask = 0
+        inputInjector.fileTransferModeEdgesMask = 0
         dragRelayController.cancel(batchID: nil)
         activeControlledPeerID = nil
         activeControllerPeerID = nil
@@ -1469,8 +1547,15 @@ extension AppCoordinator: NetworkManagerDelegate {
                     if !eligibleIDs.isEmpty {
                         self.syncPeerEdgeConfigsToConnectedPeers(onlyPeerIDs: eligibleIDs)
                     }
+                    if self.isFileTransferModeEnabled {
+                        for newPeer in newlyConnected where newPeer.protocolVersion >= 5 {
+                            self.networkManager.send(.fileTransferModeConfig(enabled: true), to: newPeer.deviceID)
+                        }
+                    }
+                    self.refreshFileTransferDockPanels(structuralChange: true)
                 } else {
                     self.syncInputCaptureLocalEdges()
+                    self.refreshFileTransferDockPanels(structuralChange: true)
                 }
 
                 if let controllingID = self.activeControlledPeerID,
@@ -1564,6 +1649,15 @@ extension AppCoordinator: NetworkManagerDelegate {
             isApplyingRemoteModifierSync = true
             isSmartModifierMappingEnabled = enabled
             isApplyingRemoteModifierSync = false
+
+        case .fileTransferModeConfig(let enabled):
+            guard isFileTransferModeEnabled != enabled else { break }
+            isApplyingRemoteFileTransferModeSync = true
+            isFileTransferModeEnabled = enabled
+            isApplyingRemoteFileTransferModeSync = false
+            for peer in connectedPeers where peer.deviceID != peerID && peer.protocolVersion >= 5 {
+                networkManager.send(.fileTransferModeConfig(enabled: enabled), to: peer.deviceID)
+            }
 
         case .enterRemote(let returnEdge, let normalizedPos):
             activateIncomingControlSession(
@@ -2096,15 +2190,30 @@ extension AppCoordinator: InputInjectorDelegate {
         }
         guard isRemoteDraggingFiles else { return }
 
+        let fileTransferMask = fileTransferDockController.activeEdgesMask
+        let effectiveMask = (exitEdgesMask | (activeIncomingReturnEdge?.bitMask ?? 0)) & ~fileTransferMask
+
         // 无缝接力启用的边缘不再弹出旧版 EdgeDropPanel 大条
         if isSeamlessDragRelayEnabled {
-            let effectiveFallbackMask = (exitEdgesMask | (activeIncomingReturnEdge?.bitMask ?? 0)) & ~(activeIncomingReturnEdge?.bitMask ?? 0)
+            let effectiveFallbackMask = effectiveMask & ~(activeIncomingReturnEdge?.bitMask ?? 0)
             if effectiveFallbackMask == 0 {
+                if activeRemoteDropEdge != nil {
+                    activeRemoteDropEdge = nil
+                    edgeDropTargetPeerID = nil
+                    edgeDropPanel.hidePanel()
+                }
                 return
             }
         }
 
-        let effectiveMask = exitEdgesMask | (activeIncomingReturnEdge?.bitMask ?? 0)
+        if effectiveMask == 0 {
+            if activeRemoteDropEdge != nil {
+                activeRemoteDropEdge = nil
+                edgeDropTargetPeerID = nil
+                edgeDropPanel.hidePanel()
+            }
+            return
+        }
         if let activeEdge = activeRemoteDropEdge {
             let bounds = displayGeometry.edgeBounds(for: activeEdge)
             if (effectiveMask & activeEdge.bitMask) == 0 || !ScreenGeometry.isNearEdge(

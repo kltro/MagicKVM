@@ -72,12 +72,13 @@ var sawClipboard = false
 var sawSharedScreenshot = false
 var sawEnterMulti = false
 var sawLeaveEdge = false
+var sawFileTransferMode = false
 var sawTransfer = false
 var sentReply = false
 
 @Sendable func maybeSendReply() {
     stateLock.lock()
-    let ready = sawMouse && sawClipboard && sawSharedScreenshot && sawEnterMulti && sawLeaveEdge && sawTransfer && !sentReply
+    let ready = sawMouse && sawClipboard && sawSharedScreenshot && sawEnterMulti && sawLeaveEdge && sawFileTransferMode && sawTransfer && !sentReply
     if ready { sentReply = true }
     stateLock.unlock()
 
@@ -90,6 +91,7 @@ var sentReply = false
         normalizedPos: 0.25
     ))
     transport.sendControlMessage(.leaveRemoteEdge(exitEdge: .right, normalizedPos: 0.75))
+    transport.sendControlMessage(.fileTransferModeConfig(enabled: false))
     let fileURL = replySourceDir.appendingPathComponent("from_mac.txt")
     let dirURL = replySourceDir.appendingPathComponent("MacFolder", isDirectory: true)
     _ = try? transferEngine.enqueueSend(urls: [fileURL, dirURL], purpose: .dropZone)
@@ -161,6 +163,11 @@ listener.newConnectionHandler = { nwConn in
                 where exitEdge == .top && abs(normalizedPos - 0.35) < 0.001:
                 stateLock.lock()
                 sawLeaveEdge = true
+                stateLock.unlock()
+                maybeSendReply()
+            case .fileTransferModeConfig(let enabled) where enabled:
+                stateLock.lock()
+                sawFileTransferMode = true
                 stateLock.unlock()
                 maybeSendReply()
             case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:

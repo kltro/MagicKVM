@@ -220,6 +220,18 @@ public final class EdgeDropPanel: NSPanel {
     public static func stageFileURLsForOutgoing(_ urls: [URL]) -> (urls: [URL], cleanupDir: URL?) {
         EdgeDropTargetView.stageDroppedURLsIfNeeded(urls)
     }
+
+    public static func hasSupportedDragContent(in pb: NSPasteboard) -> Bool {
+        EdgeDropTargetView.hasSupportedDragContent(in: pb)
+    }
+
+    public static func receiveDraggedFiles(
+        from pb: NSPasteboard,
+        promiseQueue: OperationQueue,
+        completion: @escaping @MainActor ([URL], URL?) -> Void
+    ) -> Bool {
+        EdgeDropTargetView.receiveDraggedFiles(from: pb, promiseQueue: promiseQueue, completion: completion)
+    }
 }
 
 private final class EdgeDropTargetView: NSView {
@@ -330,7 +342,7 @@ private final class EdgeDropTargetView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard hasSupportedDragContent(in: sender.draggingPasteboard) else {
+        guard Self.hasSupportedDragContent(in: sender.draggingPasteboard) else {
             onHoverChanged?(false)
             return []
         }
@@ -342,7 +354,7 @@ private final class EdgeDropTargetView: NSView {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return hasSupportedDragContent(in: sender.draggingPasteboard) ? .copy : []
+        return Self.hasSupportedDragContent(in: sender.draggingPasteboard) ? .copy : []
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -358,7 +370,22 @@ private final class EdgeDropTargetView: NSView {
             configure(edge: edge, targetDeviceName: targetName, isHovered: false)
         }
         onHoverChanged?(false)
+        return Self.receiveDraggedFiles(from: pb, promiseQueue: promiseQueue) { [weak self] urls, cleanupDir in
+            self?.onDropURLs?(urls, cleanupDir)
+        }
+    }
 
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        onHoverChanged?(false)
+        onDragSessionEnded?()
+    }
+
+    static func receiveDraggedFiles(
+        from pb: NSPasteboard,
+        promiseQueue: OperationQueue,
+        completion: @escaping @MainActor ([URL], URL?) -> Void
+    ) -> Bool {
         if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
            !promises.isEmpty
         {
@@ -383,11 +410,11 @@ private final class EdgeDropTargetView: NSView {
                     }
                 }
             }
-            group.notify(queue: .main) { [weak self] in
+            group.notify(queue: .main) {
                 if receivedURLs.isEmpty {
                     try? FileManager.default.removeItem(at: stagingDir)
                 } else {
-                    self?.onDropURLs?(receivedURLs, stagingDir)
+                    completion(receivedURLs, stagingDir)
                 }
             }
             return true
@@ -396,17 +423,11 @@ private final class EdgeDropTargetView: NSView {
         let urls = extractFileURLs(from: pb)
         guard !urls.isEmpty else { return false }
         let staged = Self.stageDroppedURLsIfNeeded(urls)
-        onDropURLs?(staged.urls, staged.cleanupDir)
+        completion(staged.urls, staged.cleanupDir)
         return true
     }
 
-    override func draggingEnded(_ sender: NSDraggingInfo) {
-        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
-        onHoverChanged?(false)
-        onDragSessionEnded?()
-    }
-
-    private func hasSupportedDragContent(in pb: NSPasteboard) -> Bool {
+    static func hasSupportedDragContent(in pb: NSPasteboard) -> Bool {
         if !extractFileURLs(from: pb).isEmpty {
             return true
         }
@@ -414,7 +435,7 @@ private final class EdgeDropTargetView: NSView {
         return pb.availableType(from: promiseTypes) != nil
     }
 
-    private func extractFileURLs(from pb: NSPasteboard) -> [URL] {
+    private static func extractFileURLs(from pb: NSPasteboard) -> [URL] {
         (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
     }
 
